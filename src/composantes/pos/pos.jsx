@@ -106,12 +106,12 @@ const POS_INACTIVITY_TIME = 5 * 60 * 1000;
   // Vente par mélange : les produits restent des lignes distinctes
   // afin de conserver le détail du stock et des rapports.
   const [showMixModal, setShowMixModal] = useState(false);
-  const [mixFormat, setMixFormat] = useState("bouteille");
+  const [mixFormat, setMixFormat] = useState("paquet");
   const [mixSearch, setMixSearch] = useState("");
   const [mixSelection, setMixSelection] = useState({});
   const [mixNotice, setMixNotice] = useState("");
+  // Nombre de paquets que le mélange doit contenir (ex. 11 ou 6).
   const [mixTargetQuantity, setMixTargetQuantity] = useState(11);
-  const [mixTotalPrice, setMixTotalPrice] = useState(50000);
 
   // Produit actuellement sélectionné
   // pour la modal des variantes
@@ -988,36 +988,48 @@ useEffect(() => {
   // VENTE PAR MÉLANGE
   // ==============================
 
-  // Retrouve la variante correspondant au format demandé.
-  // Une vente par bouteille peut utiliser le prix de base si le produit
-  // n'a pas de variantes. Un paquet doit toujours être une vraie variante.
-  const getMixSaleOption = (product, format) => {
+  // Lit le nombre de paquets indiqué dans le nom de la variante.
+  // Exemple : "10+1 paquets" devient 11 ; "6 paquets" devient 6.
+  // La quantité réelle de stock reste celle de variant.quantity (bouteilles).
+  const getPackageCountFromVariant = (variant) => {
+    const type = String(variant?.type || "").toLowerCase()
+      .normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+    const match = type.match(/(\d+(?:\s*\+\s*\d+)*)\s*(?:paquet|pack)/i)
+      || type.match(/(?:paquet|pack)\s*(?:de\s*)?(\d+(?:\s*\+\s*\d+)*)/i)
+      || type.match(/^\s*(\d+(?:\s*\+\s*\d+)*)/);
+    if (!match) return 0;
+    return match[1].split("+").reduce((sum, part) => sum + Number(part.trim()), 0);
+  };
+
+  // Pour le mélange, une variante représente une offre complète (ex. 11 paquets
+  // pour 50 000 FC et 132 bouteilles). Chaque quantité choisie dans le mélange
+  // représente UN paquet : on divise donc la conversion et le prix par le
+  // nombre de paquets de l'offre.
+  const getMixSaleOption = (product, format, targetPackageCount = mixTargetQuantity) => {
     const variants = getValidVariants(product);
-    const normalize = (value) =>
-      String(value || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
-
-    if (format === "bouteille") {
-      const variant = variants.find((item) => {
-        const type = normalize(item.type);
-        return type.includes("bouteille") || type.includes("bottle") ||
-          type === "unite" || type === "unit";
-      });
-
-      if (variant) return variant;
-      if (variants.length === 0) {
-        return {
-          type: product.stockUnit || "Bouteille",
-          quantity: 1,
-          price: product.price ?? product.sellingPrice ?? 0,
-        };
-      }
-      return null;
+    if (format === "paquet") {
+      const target = Math.max(1, Math.floor(Number(targetPackageCount) || 0));
+      return variants.find((variant) => {
+        const packageCount = getPackageCountFromVariant(variant);
+        const stockConversion = Number(variant.quantity || 0);
+        return packageCount === target
+          && stockConversion > 0
+          && Number.isInteger(stockConversion / packageCount)
+          && Number(variant.price || 0) > 0;
+      }) || null;
     }
 
-    return variants.find((item) => {
+    const normalize = (value) => String(value || "").toLowerCase()
+      .normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+    const variant = variants.find((item) => {
       const type = normalize(item.type);
-      return type.includes("paquet") || type.includes("pack");
-    }) || null;
+      return type.includes("bouteille") || type.includes("bottle") || type === "unite" || type === "unit";
+    });
+    if (variant) return variant;
+    if (variants.length === 0) {
+      return { type: product.stockUnit || "Bouteille", quantity: 1, price: product.price ?? product.sellingPrice ?? 0 };
+    }
+    return null;
   };
 
   const openMixModal = () => {
@@ -1025,12 +1037,11 @@ useEffect(() => {
       alert("Ouvrez d'abord la caisse pour effectuer une vente.");
       return;
     }
-    setMixFormat("bouteille");
+    setMixFormat("paquet");
     setMixSearch("");
     setMixSelection({});
     setMixNotice("");
     setMixTargetQuantity(11);
-    setMixTotalPrice(50000);
     setShowMixModal(true);
   };
 
@@ -1040,61 +1051,58 @@ useEffect(() => {
     setMixNotice("");
   };
 
+  const getMixReferencePrice = (selection = mixSelection) => {
+    const firstEntry = Object.entries(selection)[0];
+    if (!firstEntry) return null;
+    const product = products.find((item) => item.id === firstEntry[0]);
+    const option = product && getMixSaleOption(product, mixFormat, mixTargetQuantity);
+    return option ? Number(option.price || 0) : null;
+  };
+
   const toggleMixProduct = (product) => {
-    const option = getMixSaleOption(product, mixFormat);
+    const option = getMixSaleOption(product, mixFormat, mixTargetQuantity);
     if (!option) {
-      setMixNotice(
-        mixFormat === "paquet"
-          ? `${product.productName} ne possède pas de variante « paquet ».`
-          : `${product.productName} ne possède pas de format bouteille compatible.`
-      );
+      setMixNotice(`${product.productName} ne possède pas une variante de ${mixTargetQuantity} paquets avec une conversion valide.`);
       return;
     }
 
-    const price = Number(option.price ?? product.price ?? product.sellingPrice ?? 0);
-    const conversion = Number(option.quantity || 1);
-    if (!Number.isFinite(price) || price <= 0 || conversion <= 0) {
+    const offerPrice = Number(option.price || 0);
+    const packageCount = getPackageCountFromVariant(option);
+    const packageStockConversion = Number(option.quantity || 0) / packageCount;
+    if (!Number.isFinite(offerPrice) || offerPrice <= 0 || packageStockConversion <= 0) {
       setMixNotice(`Le prix ou la conversion de ${product.productName} est invalide.`);
       return;
     }
 
-    const selectedEntries = Object.entries(mixSelection);
-    const firstSelected = selectedEntries.length
-      ? products.find((item) => item.id === selectedEntries[0][0])
-      : null;
-    const firstOption = firstSelected
-      ? getMixSaleOption(firstSelected, mixFormat)
-      : null;
-    const referencePrice = firstOption
-      ? Number(firstOption.price ?? firstSelected.price ?? firstSelected.sellingPrice ?? 0)
-      : null;
-
-    // En mode bouteille, on conserve la règle du même prix unitaire.
-    // En mode paquet, le prix est fixé pour tout le lot mélangé.
-    if (mixFormat === "bouteille" && referencePrice !== null && price !== referencePrice) {
-      setMixNotice(
-        `Ajout refusé : ${product.productName} coûte ${price.toLocaleString("fr-FR")} FC, alors que le mélange est à ${referencePrice.toLocaleString("fr-FR")} FC.`
-      );
-      return;
-    }
-
-    setMixSelection((current) => {
-      if (current[product.id]) {
+    if (mixSelection[product.id]) {
+      setMixSelection((current) => {
         const next = { ...current };
         delete next[product.id];
         return next;
-      }
-      return { ...current, [product.id]: 1 };
-    });
+      });
+      setMixNotice("");
+      return;
+    }
+
+    const referencePrice = getMixReferencePrice();
+    if (referencePrice !== null && Math.abs(offerPrice - referencePrice) > 0.000001) {
+      setMixNotice(`Ajout refusé : ${product.productName} est à ${offerPrice.toLocaleString("fr-FR")} FC pour l'offre, alors que les produits déjà sélectionnés sont à ${referencePrice.toLocaleString("fr-FR")} FC.`);
+      return;
+    }
+
+    setMixSelection((current) => ({ ...current, [product.id]: 1 }));
     setMixNotice("");
   };
 
   const updateMixQuantity = (productId, value) => {
-    const quantity = Math.max(1, Math.floor(Number(value) || 1));
-    setMixSelection((current) => ({
-      ...current,
-      [productId]: quantity,
-    }));
+    const product = products.find((item) => item.id === productId);
+    const option = product && getMixSaleOption(product, mixFormat, mixTargetQuantity);
+    if (!product || !option) return;
+    const packageCount = getPackageCountFromVariant(option);
+    const packageStockConversion = Number(option.quantity || 0) / packageCount;
+    const maxQuantity = Math.floor(Number(product.stock || 0) / packageStockConversion);
+    const quantity = Math.min(maxQuantity, Math.max(1, Math.floor(Number(value) || 1)));
+    setMixSelection((current) => ({ ...current, [productId]: quantity }));
   };
 
   const confirmMixSale = () => {
@@ -1104,124 +1112,73 @@ useEffect(() => {
       return;
     }
 
-    const selectedQuantity = selected.reduce((sum, [, quantity]) => sum + Number(quantity || 0), 0);
-    const targetQuantity = Math.max(1, Math.floor(Number(mixTargetQuantity) || 0));
-    const totalMixPrice = Number(mixTotalPrice);
-
-    if (mixFormat === "paquet") {
-      if (targetQuantity <= 0 || !Number.isFinite(totalMixPrice) || totalMixPrice <= 0) {
-        setMixNotice("Indiquez un nombre de paquets et un prix total valides.");
-        return;
-      }
-      if (selectedQuantity !== targetQuantity) {
-        setMixNotice(`Le mélange doit contenir exactement ${targetQuantity} paquets. Vous en avez sélectionné ${selectedQuantity}.`);
-        return;
-      }
+    const targetPackageCount = Math.max(1, Math.floor(Number(mixTargetQuantity) || 0));
+    const selectedPackageCount = selected.reduce((sum, [, quantity]) => sum + Number(quantity || 0), 0);
+    if (selectedPackageCount !== targetPackageCount) {
+      setMixNotice(`Le mélange doit contenir exactement ${targetPackageCount} paquets. Vous en avez sélectionné ${selectedPackageCount}.`);
+      return;
     }
 
     let preparedItems = [];
+    let referenceOfferPrice = null;
     const mixGroupId = `mix-${Date.now()}`;
 
-    for (const [productId, quantity] of selected) {
+    for (const [productId, rawQuantity] of selected) {
+      const quantity = Math.floor(Number(rawQuantity) || 0);
       const product = products.find((item) => item.id === productId);
-      const option = product && getMixSaleOption(product, mixFormat);
-      if (!product || !option) {
-        setMixNotice("Un des produits sélectionnés n'est plus disponible dans ce format.");
+      const option = product && getMixSaleOption(product, "paquet", targetPackageCount);
+      if (!product || !option || quantity <= 0) {
+        setMixNotice("Un des produits sélectionnés ne possède plus la variante demandée.");
         return;
       }
 
-      const regularPrice = Number(option.price ?? product.price ?? product.sellingPrice ?? 0);
-      const conversion = Number(option.quantity || 1);
-      const variantType = option.type?.trim() || (mixFormat === "bouteille" ? "Bouteille" : "Paquet");
+      const offerPrice = Number(option.price || 0);
+      if (referenceOfferPrice === null) referenceOfferPrice = offerPrice;
+      if (Math.abs(offerPrice - referenceOfferPrice) > 0.000001) {
+        setMixNotice("Vente refusée : tous les produits du mélange doivent avoir exactement le même prix d'offre.");
+        return;
+      }
+
+      const packageCount = getPackageCountFromVariant(option);
+      const fullOfferStockConversion = Number(option.quantity || 0);
+      const packageStockConversion = fullOfferStockConversion / packageCount;
+      if (!Number.isInteger(packageStockConversion) || packageStockConversion <= 0) {
+        setMixNotice(`La conversion de ${product.productName} est invalide : impossible de convertir l'offre en paquets individuels.`);
+        return;
+      }
+
       const alreadyInTicket = ticket
-        .filter((item) => item.productId === productId && item.variantType === variantType)
-        .reduce((sum, item) => sum + Number(item.quantity || 0), 0);
-      const requiredStock = (alreadyInTicket + quantity) * conversion;
-
+        .filter((item) => item.productId === productId)
+        .reduce((sum, item) => sum + Number(item.quantity || 0) * Number(item.variantQuantity || 1), 0);
+      const requiredStock = alreadyInTicket + quantity * packageStockConversion;
       if (requiredStock > Number(product.stock || 0)) {
-        setMixNotice(
-          `Stock insuffisant pour ${product.productName}. Disponible : ${Math.floor(Number(product.stock || 0) / conversion)} ${variantType}(s).`
-        );
+        setMixNotice(`Stock insuffisant pour ${product.productName}. Disponible : ${Math.floor(Math.max(0, Number(product.stock || 0) - alreadyInTicket) / packageStockConversion)} paquet(s).`);
         return;
       }
 
+      const basePurchasePrice = Number(product.purchasePrice || 0);
       preparedItems.push({
         productId: product.id,
         name: product.productName || "Produit",
-        // Le prix est attribué après la collecte de tous les produits du mélange.
-        price: regularPrice,
-        regularPrice,
+        price: referenceOfferPrice / targetPackageCount,
         quantity,
-        variantType,
-        variantQuantity: conversion,
+        variantType: `Paquet (mélange ${targetPackageCount})`,
+        variantQuantity: packageStockConversion,
         stockUnit: product.stockUnit || "",
         stockAvailable: Number(product.stock || 0),
         categoryName: product.categoryName || product.category || "Non classé",
-        basePurchasePrice: Number(product.purchasePrice || 0),
-        purchasePrice: Number(product.purchasePrice || 0) * conversion,
+        basePurchasePrice,
+        purchasePrice: basePurchasePrice * packageStockConversion,
         mixGroupId,
-        mixFormat,
-        mixTotalPrice: mixFormat === "paquet" ? totalMixPrice : null,
-        mixTargetQuantity: mixFormat === "paquet" ? targetQuantity : null,
+        mixFormat: "paquet",
+        mixPricingModel: "per-package",
+        mixOfferPrice: referenceOfferPrice,
+        mixPackageCount: targetPackageCount,
+        mixOfferVariantType: option.type,
       });
     }
 
-    if (mixFormat === "paquet") {
-      // Répartir le prix global selon le coût réel de chaque ligne,
-      // au lieu d'attribuer le même prix à chaque paquet.
-      const normalizedMixPrice = Math.round(totalMixPrice * 100) / 100;
-      const totalMixPurchaseCost = preparedItems.reduce(
-        (sum, item) => sum + item.purchasePrice * item.quantity,
-        0
-      );
-
-      if (normalizedMixPrice + 0.001 < totalMixPurchaseCost) {
-        setMixNotice(
-          `Vente refusée : le mélange coûte ${totalMixPurchaseCost.toLocaleString("fr-FR", { maximumFractionDigits: 2 })} FC à l'achat, mais son prix total est de ${normalizedMixPrice.toLocaleString("fr-FR", { maximumFractionDigits: 2 })} FC. Augmentez le prix du mélange pour ne pas vendre à perte.`
-        );
-        return;
-      }
-
-      const totalAllocationWeight = totalMixPurchaseCost > 0
-        ? totalMixPurchaseCost
-        : preparedItems.reduce((sum, item) => sum + item.regularPrice * item.quantity, 0);
-
-      if (totalAllocationWeight <= 0) {
-        setMixNotice("Impossible de répartir le prix : les coûts et prix des produits sont invalides.");
-        return;
-      }
-
-      let allocatedAmount = 0;
-      preparedItems = preparedItems.map((item, index) => {
-        const weight = totalMixPurchaseCost > 0
-          ? (item.purchasePrice * item.quantity) / totalAllocationWeight
-          : (item.regularPrice * item.quantity) / totalAllocationWeight;
-        const lineAmount = index === preparedItems.length - 1
-          ? Math.round((normalizedMixPrice - allocatedAmount) * 100) / 100
-          : Math.round(normalizedMixPrice * weight * 100) / 100;
-        allocatedAmount += lineAmount;
-        const { regularPrice, ...saleItem } = item;
-        return {
-          ...saleItem,
-          price: item.quantity > 0 ? lineAmount / item.quantity : 0,
-        };
-      });
-    } else {
-      preparedItems = preparedItems.map(({ regularPrice, ...item }) => item);
-    }
-
-    if (mixFormat === "bouteille") {
-      const prices = [...new Set(preparedItems.map((item) => item.price))];
-      if (prices.length !== 1) {
-        setMixNotice("En vente par bouteille, tous les produits doivent avoir exactement le même prix.");
-        return;
-      }
-    }
-
-    // Garder chaque ligne du mélange séparée : cela évite de fusionner
-    // son prix spécial avec une vente normale du même produit.
     setTicket((current) => [...current, ...preparedItems]);
-
     setShowMixModal(false);
     setMixSelection({});
     setMixSearch("");
@@ -1232,7 +1189,7 @@ useEffect(() => {
     if (product.isActive === false) return false;
     const name = String(product.productName || "").toLowerCase();
     if (!name.includes(mixSearch.toLowerCase())) return false;
-    return Boolean(getMixSaleOption(product, mixFormat));
+    return Boolean(getMixSaleOption(product, "paquet", mixTargetQuantity));
   });
 
   // ==============================
@@ -1777,6 +1734,29 @@ if (!cashSession?.id) {
     return false;
   }
 
+  // Un mélange doit toujours conserver exactement le nombre de paquets
+  // demandé, même si le vendeur modifie ensuite les quantités sur le ticket.
+  const mixGroupsOnTicket = new Map();
+  ticket.forEach((item) => {
+    if (item.mixPricingModel !== "per-package" || !item.mixGroupId) return;
+    if (!mixGroupsOnTicket.has(item.mixGroupId)) mixGroupsOnTicket.set(item.mixGroupId, []);
+    mixGroupsOnTicket.get(item.mixGroupId).push(item);
+  });
+  for (const items of mixGroupsOnTicket.values()) {
+    const expectedCount = Number(items[0]?.mixPackageCount || 0);
+    const actualCount = items.reduce((sum, item) => sum + Number(item.quantity || 0), 0);
+    if (expectedCount <= 0 || actualCount !== expectedCount) {
+      alert(`Mélange incomplet ou modifié : il faut exactement ${expectedCount} paquets. Quantité actuelle : ${actualCount}. Corrigez le ticket avant de payer.`);
+      return false;
+    }
+    const expectedOfferPrice = Number(items[0]?.mixOfferPrice || 0);
+    const actualOfferPrice = items.reduce((sum, item) => sum + Number(item.price || 0) * Number(item.quantity || 0), 0);
+    if (Math.abs(actualOfferPrice - expectedOfferPrice) > 0.02) {
+      alert("Le prix du mélange ne correspond plus au prix de l'offre. Retirez le mélange et recréez-le.");
+      return false;
+    }
+  }
+
   if (!Number.isFinite(received) || received < 0 || (!creditCustomer && received < total)) {
     return false;
   }
@@ -1848,6 +1828,11 @@ if (!cashSession?.id) {
       const purchasePrice =
         Number(item.purchasePrice || 0);
 
+      // Le prix spécial est le prix de l'offre divisé par le nombre de paquets.
+      // On recalcule toujours la ligne avec la quantité actuelle du ticket.
+      const lineTotal = sellingPrice * quantity;
+      const linePurchaseCost = purchasePrice * quantity;
+
       return {
         productId: item.productId,
         name: item.name,
@@ -1876,20 +1861,20 @@ if (!cashSession?.id) {
         stockUnit:
           item.stockUnit || "",
 
-        lineTotal:
-          sellingPrice * quantity,
+        lineTotal,
 
-        linePurchaseCost:
-          purchasePrice * quantity,
+        linePurchaseCost,
 
         mixGroupId: item.mixGroupId || null,
         mixFormat: item.mixFormat || null,
-        mixTotalPrice: item.mixTotalPrice || null,
-        mixTargetQuantity: item.mixTargetQuantity || null,
+        // Les nouveaux mélanges utilisent un prix spécial par paquet.
+        // mixTotalPrice/mixTargetQuantity restent réservés aux anciennes ventes.
+        mixPricingModel: item.mixPricingModel || null,
+        mixOfferPrice: item.mixOfferPrice ?? null,
+        mixPackageCount: item.mixPackageCount ?? null,
+        mixOfferVariantType: item.mixOfferVariantType || null,
 
-        profit:
-          (sellingPrice - purchasePrice) *
-          quantity,
+        profit: lineTotal - linePurchaseCost,
       };
     });
 
@@ -3551,18 +3536,25 @@ Clôture de caisse
               <button type="button" onClick={() => setShowMixModal(false)} style={{ border: 0, background: "#eef2f7", borderRadius: 8, padding: "8px 12px" }}>✕</button>
             </div>
 
-            <div style={{ display: "flex", gap: 8, margin: "18px 0 12px" }}>
-              
-              <button
-                type="button"
-                onClick={() => changeMixFormat("paquet")}
-                style={{
-                  flex: 1, padding: 12, borderRadius: 10,
-                  border: mixFormat === "paquet" ? "2px solid #6d28d9" : "1px solid #cbd5e1",
-                  background: mixFormat === "paquet" ? "#f3e8ff" : "#fff",
-                  color: "#172033", fontWeight: 700
-                }}
-              > Par paquet</button>
+            <div style={{ display: "grid", gridTemplateColumns: "1fr", gap: 10, margin: "18px 0 12px" }}>
+              <label style={{ display: "grid", gap: 5, fontSize: 13, color: "#475569", fontWeight: 700 }}>
+                Nombre de paquets à composer
+                <input
+                  type="number"
+                  min="2"
+                  step="1"
+                  value={mixTargetQuantity}
+                  onChange={(event) => {
+                    setMixTargetQuantity(Math.max(2, Math.floor(Number(event.target.value) || 2)));
+                    setMixSelection({});
+                    setMixNotice("");
+                  }}
+                  style={{ width: "100%", boxSizing: "border-box", padding: 11, border: "1px solid #cbd5e1", borderRadius: 8 }}
+                />
+              </label>
+              <p style={{ fontSize: 12, color: "#64748b", margin: 0 }}>
+                Le système recherche les offres correspondant à ce nombre de paquets. Par exemple, 11 paquets correspondent à 132 bouteilles si la variante est enregistrée ainsi. Les produits proposés doivent avoir le même prix d'offre.
+              </p>
             </div>
 
             <input
@@ -3573,47 +3565,26 @@ Clôture de caisse
               style={{ width: "100%", boxSizing: "border-box", padding: 12, border: "1px solid #cbd5e1", borderRadius: 9, marginBottom: 10 }}
             />
 
-            <p style={{ fontSize: 12, color: "#64748b", margin: "0 0 10px" }}>
-              {mixFormat === "bouteille"
-                ? "Sélectionnez des produits vendus au même prix par bouteille."
-                : "Composez un lot avec plusieurs produits. Le prix indiqué sera celui de tout le mélange."}
-            </p>
-
-            {mixFormat === "paquet" && (
-              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, marginBottom: 12 }}>
-                <label style={{ display: "grid", gap: 5, fontSize: 12, color: "#475569", fontWeight: 700 }}>
-                  Nombre total de paquets
-                  <input
-                    type="number"
-                    min="2"
-                    value={mixTargetQuantity}
-                    onChange={(event) => setMixTargetQuantity(Math.max(2, Math.floor(Number(event.target.value) || 2)))}
-                    style={{ width: "100%", boxSizing: "border-box", padding: 10, border: "1px solid #cbd5e1", borderRadius: 8 }}
-                  />
-                </label>
-                <label style={{ display: "grid", gap: 5, fontSize: 12, color: "#475569", fontWeight: 700 }}>
-                  Prix total du mélange (FC)
-                  <input
-                    type="number"
-                    min="1"
-                    value={mixTotalPrice}
-                    onChange={(event) => setMixTotalPrice(event.target.value)}
-                    style={{ width: "100%", boxSizing: "border-box", padding: 10, border: "1px solid #cbd5e1", borderRadius: 8 }}
-                  />
-                </label>
-                <div style={{ gridColumn: "1 / -1", background: "#f1f5f9", borderRadius: 8, padding: 10, fontSize: 13 }}>
-                  Paquets sélectionnés : <strong>{Object.values(mixSelection).reduce((sum, quantity) => sum + Number(quantity || 0), 0)} / {mixTargetQuantity}</strong>
-                  {" · "}Prix moyen : <strong>{(Number(mixTotalPrice || 0) / Math.max(1, Number(mixTargetQuantity || 1))).toLocaleString("fr-FR", { maximumFractionDigits: 2 })} FC / paquet</strong>
-                </div>
-              </div>
-            )}
+            <div style={{ background: "#f1f5f9", borderRadius: 8, padding: 10, fontSize: 13, marginBottom: 12 }}>
+              Paquets sélectionnés : <strong>{Object.values(mixSelection).reduce((sum, quantity) => sum + Number(quantity || 0), 0)} / {mixTargetQuantity}</strong>
+              {getMixReferencePrice() !== null && (
+                <> · Prix de l'offre : <strong>{getMixReferencePrice().toLocaleString("fr-FR")} FC</strong> · Prix par paquet : <strong>{(getMixReferencePrice() / Math.max(1, Number(mixTargetQuantity || 1))).toLocaleString("fr-FR", { maximumFractionDigits: 2 })} FC</strong></>
+              )}
+            </div>
 
             <div style={{ display: "grid", gap: 8 }}>
               {mixProducts.map((product) => {
-                const option = getMixSaleOption(product, mixFormat);
-                const price = Number(option?.price ?? product.price ?? product.sellingPrice ?? 0);
-                const conversion = Number(option?.quantity || 1);
-                const maxQuantity = Math.floor(Number(product.stock || 0) / conversion);
+                const option = getMixSaleOption(product, "paquet", mixTargetQuantity);
+                const offerPrice = Number(option?.price || 0);
+                const packageCount = getPackageCountFromVariant(option);
+                const conversion = packageCount > 0 ? Number(option?.quantity || 0) / packageCount : 0;
+                const alreadyInTicket = ticket
+                  .filter((item) => item.productId === product.id)
+                  .reduce((sum, item) => sum + Number(item.quantity || 0) * Number(item.variantQuantity || 1), 0);
+                const availableBaseStock = Math.max(0, Number(product.stock || 0) - alreadyInTicket);
+                const maxQuantity = conversion > 0 ? Math.floor(availableBaseStock / conversion) : 0;
+                const referencePrice = getMixReferencePrice();
+                const priceMismatch = referencePrice !== null && Math.abs(offerPrice - referencePrice) > 0.000001;
                 const isSelected = Boolean(mixSelection[product.id]);
                 return (
                   <div key={product.id} style={{
@@ -3626,13 +3597,15 @@ Clôture de caisse
                       type="checkbox"
                       checked={isSelected}
                       onChange={() => toggleMixProduct(product)}
-                      disabled={!isSelected && maxQuantity < 1}
+                      disabled={!isSelected && (maxQuantity < 1 || priceMismatch)}
                     />
                     <div style={{ flex: 1, minWidth: 0 }}>
                       <strong>{product.productName}</strong>
                       <div style={{ fontSize: 12, color: "#64748b" }}>
-                        {mixFormat === "paquet" ? `Prix habituel : ${price.toLocaleString("fr-FR")} FC / paquet` : `${price.toLocaleString("fr-FR")} FC / ${mixFormat}`}
-                        {" · "}Stock : {maxQuantity} {mixFormat}(s)
+                        Offre {mixTargetQuantity} paquets : {offerPrice.toLocaleString("fr-FR")} FC
+                        {" · "}Prix spécial/paquet : {(offerPrice / Math.max(1, mixTargetQuantity)).toLocaleString("fr-FR", { maximumFractionDigits: 2 })} FC
+                        {" · "}Stock : {maxQuantity} paquet(s)
+                        {priceMismatch ? " · Prix différent" : ""}
                       </div>
                     </div>
                     {isSelected && (
@@ -3651,7 +3624,7 @@ Clôture de caisse
               })}
               {mixProducts.length === 0 && (
                 <p style={{ textAlign: "center", color: "#64748b", padding: 18 }}>
-                  Aucun produit disponible pour ce format.
+                  Aucun produit ne possède une variante correspondant à ce nombre de paquets.
                 </p>
               )}
             </div>
@@ -3666,7 +3639,7 @@ Clôture de caisse
               <button type="button" onClick={() => setShowMixModal(false)} style={{ flex: 1, padding: 12, borderRadius: 9, border: "1px solid #cbd5e1", background: "#fff" }}>
                 Annuler
               </button>
-              <button type="button" onClick={confirmMixSale} disabled={Object.keys(mixSelection).length < 2} style={{ flex: 1, padding: 12, borderRadius: 9, border: 0, background: "#6d28d9", color: "#fff", fontWeight: 700, opacity: Object.keys(mixSelection).length < 2 ? .5 : 1 }}>
+              <button type="button" onClick={confirmMixSale} disabled={Object.keys(mixSelection).length < 2 || Object.values(mixSelection).reduce((sum, quantity) => sum + Number(quantity || 0), 0) !== Number(mixTargetQuantity)} style={{ flex: 1, padding: 12, borderRadius: 9, border: 0, background: "#6d28d9", color: "#fff", fontWeight: 700, opacity: Object.keys(mixSelection).length < 2 || Object.values(mixSelection).reduce((sum, quantity) => sum + Number(quantity || 0), 0) !== Number(mixTargetQuantity) ? .5 : 1 }}>
                 Ajouter au ticket ({Object.keys(mixSelection).length})
               </button>
             </div>

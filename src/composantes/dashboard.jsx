@@ -3,6 +3,7 @@ import { useEffect, useState } from "react";
 import {
   collection,
   doc,
+  getDoc,
   getDocsFromServer,
   onSnapshot,
   query,
@@ -16,6 +17,22 @@ import { db } from "../firebase";
 import { useNavigate } from "react-router-dom";
 
 import styles from "./dashbord.module.css";
+
+// Montant réellement reçu : on tient compte des champs historiques et de paymentHistory.
+const getSaleReceivedAmount = (sale) => {
+  const total = Math.max(0, Number(sale?.total || 0));
+  const historyTotal = (Array.isArray(sale?.paymentHistory) ? sale.paymentHistory : [])
+    .reduce((sum, payment) => sum + Math.max(0, Number(payment?.amount || 0)), 0);
+  const receivedFields = [sale?.amountReceived, sale?.cashReceived]
+    .filter((value) => value !== undefined && value !== null && Number.isFinite(Number(value)))
+    .map(Number);
+  let received = Math.max(historyTotal, ...receivedFields, 0);
+  if (String(sale?.paymentStatus || '').toLowerCase() === 'paid') received = Math.max(received, total);
+  return Math.min(total, Math.max(0, received));
+};
+
+const getSaleRemainingAmount = (sale) =>
+  Math.max(0, Number(sale?.total || 0) - getSaleReceivedAmount(sale));
 
 function Dashboard() {
 
@@ -221,21 +238,22 @@ function Dashboard() {
       (snapshot) => {
         const pendingSales = snapshot.docs
           .map((saleDoc) => ({
-            id: saleDoc.id,
             ...saleDoc.data(),
+            // L'identifiant Firestore doit rester prioritaire sur un éventuel champ "id" stocké dans le document.
+            id: saleDoc.id,
           }))
-          .filter((sale) => {
-            const remaining = Number(
-              sale.remainingAmount ??
-              Math.max(0, Number(sale.total || 0) - Number(sale.amountReceived || 0))
-            );
-
-            return (
-              ["unpaid", "partial"].includes(sale.paymentStatus) &&
-              remaining > 0 &&
-              sale.status !== "pending_sync"
-            );
-          })
+          .map((sale) => ({
+            ...sale,
+            amountReceived: getSaleReceivedAmount(sale),
+            remainingAmount: getSaleRemainingAmount(sale),
+          }))
+          .filter((sale) => (
+            ["unpaid", "partial"].includes(String(sale.paymentStatus || "").toLowerCase()) &&
+            sale.remainingAmount > 0 &&
+            !["pending_sync", "cancelled", "canceled", "annulled"].includes(
+              String(sale.status || "").toLowerCase()
+            )
+          ))
           .sort((a, b) => {
             const dateA = a.createdAt?.toDate
               ? a.createdAt.toDate().getTime()
@@ -454,16 +472,52 @@ function Dashboard() {
   const formatMoney = (value) =>
     `${Number(value || 0).toLocaleString("fr-FR")} FC`;
 
+  const totalUnpaidAmount = unpaidSales.reduce(
+    (sum, sale) => sum + getSaleRemainingAmount(sale),
+    0
+  );
+
   const closeNotifications = () => {
     setShowNotifications(false);
     setActiveNotification(null);
   };
 
   // Encaisser un paiement total ou partiel sur une vente à crédit.
-  // Le paiement est ajouté à la caisse ouverte de l'utilisateur connecté.
+  // On utilise la caisse réellement ouverte par le POS sur cet appareil.
+  const getActiveCashSessionForPayment = async () => {
+    let activeCashier = null;
+    try {
+      activeCashier = JSON.parse(localStorage.getItem("stockManagerActiveCashier") || "null");
+    } catch (error) {
+      console.warn("Session de caisse locale illisible :", error);
+    }
+
+    if (activeCashier?.storeId === storeId && activeCashier?.cashSessionId) {
+      const cashRef = doc(db, "cashSessions", activeCashier.cashSessionId);
+      const cashSnapshot = await getDoc(cashRef);
+      if (cashSnapshot.exists()) {
+        const cashData = cashSnapshot.data();
+        if (cashData.status === "open" && cashData.storeId === storeId &&
+            cashData.userId === activeCashier.userId) {
+          return { id: cashSnapshot.id, ref: cashRef, data: cashData };
+        }
+      }
+    }
+
+    if (!userId) throw new Error("NO_OPEN_CASH");
+    const openCashSnapshot = await getDocsFromServer(query(
+      collection(db, "cashSessions"),
+      where("storeId", "==", storeId),
+      where("userId", "==", userId),
+      where("status", "==", "open")
+    ));
+    if (openCashSnapshot.empty) throw new Error("NO_OPEN_CASH");
+    const cashDoc = openCashSnapshot.docs[0];
+    return { id: cashDoc.id, ref: cashDoc.ref, data: cashDoc.data() };
+  };
+
   const recordDebtPayment = async () => {
     if (!selectedDebt || savingDebtPayment) return;
-
     if (!navigator.onLine) {
       alert("Une connexion Internet est nécessaire pour enregistrer ce paiement.");
       return;
@@ -481,68 +535,52 @@ function Dashboard() {
 
     setSavingDebtPayment(true);
     try {
-      const openCashSnapshot = await getDocsFromServer(query(
-        collection(db, "cashSessions"),
-        where("storeId", "==", storeId),
-        where("userId", "==", userId),
-        where("status", "==", "open")
-      ));
-
-      if (openCashSnapshot.empty) {
-        throw new Error("NO_OPEN_CASH");
-      }
-
-      const activeCashSessionId = openCashSnapshot.docs[0].id;
+      const activeCash = await getActiveCashSessionForPayment();
       const saleRef = doc(db, "sales", selectedDebt.id);
-      const cashRef = doc(db, "cashSessions", activeCashSessionId);
 
       await runTransaction(db, async (transaction) => {
         const saleSnapshot = await transaction.get(saleRef);
+        const cashSnapshot = await transaction.get(activeCash.ref);
         if (!saleSnapshot.exists()) throw new Error("SALE_NOT_FOUND");
+        if (!cashSnapshot.exists() || cashSnapshot.data().status !== "open" ||
+            cashSnapshot.data().storeId !== storeId) throw new Error("NO_OPEN_CASH");
 
         const currentSale = saleSnapshot.data();
         if (currentSale.storeId !== storeId) throw new Error("INVALID_STORE");
         if (currentSale.status === "cancelled") throw new Error("SALE_CANCELLED");
 
-        const total = Number(currentSale.total || 0);
-        const alreadyReceived = Number(currentSale.amountReceived ?? currentSale.cashReceived ?? 0);
+        const total = Math.max(0, Number(currentSale.total || 0));
+        const history = Array.isArray(currentSale.paymentHistory) ? currentSale.paymentHistory : [];
+        const historyTotal = history.reduce((sum, payment) => sum + Math.max(0, Number(payment.amount || 0)), 0);
+        const fieldReceived = Math.max(0, Number(currentSale.amountReceived ?? 0), Number(currentSale.cashReceived ?? 0));
+        let alreadyReceived = Math.min(total, Math.max(fieldReceived, historyTotal));
+        if (String(currentSale.paymentStatus || "").toLowerCase() === "paid") alreadyReceived = total;
         const remaining = Math.max(0, total - alreadyReceived);
         if (remaining <= 0) throw new Error("ALREADY_PAID");
         if (amount > remaining) throw new Error("PAYMENT_TOO_HIGH");
 
-        const cashSnapshot = await transaction.get(cashRef);
-        if (!cashSnapshot.exists() || cashSnapshot.data().status !== "open") {
-          throw new Error("NO_OPEN_CASH");
-        }
-
         const nextReceived = alreadyReceived + amount;
         const nextRemaining = Math.max(0, total - nextReceived);
         const nextStatus = nextRemaining === 0 ? "paid" : "partial";
-        const previousHistory = Array.isArray(currentSale.paymentHistory)
-          ? currentSale.paymentHistory
-          : [];
+        const cashData = cashSnapshot.data();
 
         transaction.update(saleRef, {
           amountReceived: nextReceived,
           remainingAmount: nextRemaining,
           paymentStatus: nextStatus,
-          paymentMethod: currentSale.paymentMethod === "credit"
-            ? "cash"
-            : (currentSale.paymentMethod || "cash"),
-          paymentHistory: [...previousHistory, {
+          paymentMethod: currentSale.paymentMethod === "credit" ? "cash" : (currentSale.paymentMethod || "cash"),
+          paymentHistory: [...history, {
             amount,
             method: "cash",
             paidAt: new Date().toISOString(),
-            userId,
-            userName,
-            cashSessionId: activeCashSessionId,
+            userId: activeCash.data.userId || userId,
+            userName: activeCash.data.userName || userName,
+            cashSessionId: activeCash.id,
           }],
           lastPaymentAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
-
-        const cashData = cashSnapshot.data();
-        transaction.update(cashRef, {
+        transaction.update(activeCash.ref, {
           totalSales: Number(cashData.totalSales || 0) + amount,
           updatedAt: serverTimestamp(),
         });
@@ -554,20 +592,27 @@ function Dashboard() {
     } catch (error) {
       console.error("Erreur encaissement dette :", error);
       const messages = {
-        NO_OPEN_CASH: "Vous devez ouvrir votre caisse avant d'encaisser une dette.",
+        NO_OPEN_CASH: "La caisse active est introuvable ou n'est plus ouverte. Vérifiez la caisse POS.",
         SALE_NOT_FOUND: "Cette vente est introuvable.",
-        INVALID_STORE: "Cette vente n'appartient pas à ce magasin.",
+        INVALID_STORE: "Cette vente n'appartient pas à votre magasin.",
         SALE_CANCELLED: "Impossible d'encaisser une vente annulée.",
         PAYMENT_TOO_HIGH: "Le montant dépasse le reste à payer.",
-        ALREADY_PAID: "Cette dette est déjà entièrement réglée.",
+        ALREADY_PAID: "Cette dette est déjà entièrement réglée. Actualisez le Dashboard.",
       };
-      alert(messages[error.message] || "Impossible d'enregistrer le paiement.");
+      alert(messages[error.message] || `Impossible d'enregistrer le paiement. ${error.code ? `[${error.code}] ` : ""}${error.message || "Erreur inconnue"}`);
     } finally {
       setSavingDebtPayment(false);
     }
   };
 
   const cards = [
+
+    {
+      title: "POS (Test)",
+      description: "Accéder au point de vente pour tester les ventes",
+      path: "/pos",
+      icon: "🛒",
+    },
 
     {
 
@@ -1005,6 +1050,9 @@ function Dashboard() {
                     <h3 className={styles.notificationDetailsTitle}>
                       Ventes à encaisser ({unpaidSales.length})
                     </h3>
+                    <p style={{ margin: "-4px 0 14px", color: "#9a3412", fontWeight: 700 }}>
+                      Total restant à encaisser : {formatMoney(totalUnpaidAmount)}
+                    </p>
                     {unpaidSalesLoading ? (
                       <p className={styles.notificationsLoading}>Chargement des ventes...</p>
                     ) : unpaidSales.length === 0 ? (
@@ -1030,8 +1078,7 @@ function Dashboard() {
                       <div className={styles.notificationDetailsList}>
                         {filteredUnpaidSales.map((sale) => {
                           const remaining = Number(
-                            sale.remainingAmount ??
-                            Math.max(0, Number(sale.total || 0) - Number(sale.amountReceived || 0))
+                            getSaleRemainingAmount(sale)
                           );
                           return (
                             <article key={sale.id} className={styles.notificationDetailCard}>
@@ -1051,7 +1098,8 @@ function Dashboard() {
                                 type="button"
                                 className={styles.debtPaymentButton}
                                 onClick={() => {
-                                  setSelectedDebt(sale);
+                                  const normalizedSale = { ...sale, amountReceived: getSaleReceivedAmount(sale), remainingAmount: remaining };
+                                  setSelectedDebt(normalizedSale);
                                   setDebtPaymentAmount(String(remaining));
                                 }}
                               >

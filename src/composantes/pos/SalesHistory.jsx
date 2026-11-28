@@ -34,6 +34,22 @@ import styles from "./salesHistory.module.css";
 
 
 
+// Calcule le montant encaissé même si certains anciens documents ont des champs incohérents.
+const getSaleReceivedAmount = (sale) => {
+  const total = Math.max(0, Number(sale?.total || 0));
+  const historyTotal = (Array.isArray(sale?.paymentHistory) ? sale.paymentHistory : [])
+    .reduce((sum, payment) => sum + Math.max(0, Number(payment?.amount || 0)), 0);
+  const receivedFields = [sale?.amountReceived, sale?.cashReceived]
+    .filter((value) => value !== undefined && value !== null && Number.isFinite(Number(value)))
+    .map(Number);
+  let received = Math.max(historyTotal, ...receivedFields, 0);
+  if (String(sale?.paymentStatus || '').toLowerCase() === 'paid') received = Math.max(received, total);
+  return Math.min(total, Math.max(0, received));
+};
+
+const getSaleRemainingAmount = (sale) =>
+  Math.max(0, Number(sale?.total || 0) - getSaleReceivedAmount(sale));
+
 function SalesHistory() {
 
   const navigate = useNavigate();
@@ -49,6 +65,18 @@ function SalesHistory() {
   const LOCAL_HISTORY_KEY = "stockManagerLocalSalesHistory";
 
   const [loading, setLoading] = useState(true);
+
+  // Filtre de l'historique : aujourd'hui par défaut.
+  const localDateInput = (date) => {
+    const year = date.getFullYear();
+    const month = String(date.getMonth() + 1).padStart(2, "0");
+    const day = String(date.getDate()).padStart(2, "0");
+    return `${year}-${month}-${day}`;
+  };
+  const initialToday = localDateInput(new Date());
+  const [dateFrom, setDateFrom] = useState(initialToday);
+  const [dateTo, setDateTo] = useState(initialToday);
+  const [datePreset, setDatePreset] = useState("today");
 
   const [selectedSale, setSelectedSale] = useState(null);
   const [printing, setPrinting] = useState(false);
@@ -393,84 +421,58 @@ function SalesHistory() {
 
 
   // ==============================
-
-  // VENTES DU JOUR
-
+  // FILTRER LES VENTES PAR PÉRIODE
   // ==============================
 
-
-
-  const isToday = (timestamp) => {
-
-    const date = getDate(timestamp);
-
-
-
-    if (!date) return false;
-
-
-
+  const setQuickDateRange = (preset) => {
     const today = new Date();
+    const end = localDateInput(today);
+    const startDate = new Date(today.getFullYear(), today.getMonth(), today.getDate());
 
-
-
-    return (
-
-      date.getDate() === today.getDate() &&
-
-      date.getMonth() === today.getMonth() &&
-
-      date.getFullYear() === today.getFullYear()
-
-    );
-
+    if (preset === "yesterday") {
+      startDate.setDate(startDate.getDate() - 1);
+      const yesterday = localDateInput(startDate);
+      setDateFrom(yesterday);
+      setDateTo(yesterday);
+    } else if (preset === "last7") {
+      startDate.setDate(startDate.getDate() - 6);
+      setDateFrom(localDateInput(startDate));
+      setDateTo(end);
+    } else {
+      setDateFrom(end);
+      setDateTo(end);
+    }
+    setDatePreset(preset);
   };
 
+  const isInSelectedRange = (timestamp) => {
+    const date = getDate(timestamp);
+    if (!date || !dateFrom || !dateTo) return false;
+    const from = new Date(`${dateFrom}T00:00:00`);
+    const to = new Date(`${dateTo}T23:59:59.999`);
+    return date >= from && date <= to;
+  };
 
+  const periodSales = useMemo(() => {
+    if (!dateFrom || !dateTo || dateFrom > dateTo) return [];
+    return allSales.filter((sale) =>
+      isInSelectedRange(sale.offlineCreatedAt || sale.createdAt || sale.paidAt)
+    );
+  }, [allSales, dateFrom, dateTo]);
 
-  const todaySales = useMemo(
+  const activeSales = periodSales.filter((sale) => sale.status !== "cancelled");
+  const cancelledSales = periodSales.filter((sale) => sale.status === "cancelled");
+  const totalToday = activeSales.reduce((sum, sale) => sum + Number(sale.total || 0), 0);
 
-    () =>
-
-      allSales.filter((sale) =>
-
-        isToday(sale.offlineCreatedAt || sale.createdAt || sale.paidAt)
-
-      ),
-
-    [allSales]
-
-  );
-
-
-
-  const activeSales = todaySales.filter(
-
-    (sale) => sale.status !== "cancelled"
-
-  );
-
-
-
-  const cancelledSales = todaySales.filter(
-
-    (sale) => sale.status === "cancelled"
-
-  );
-
-
-
-  const totalToday = activeSales.reduce(
-    (sum, sale) => sum + Number(sale.total || 0), 0
-  );
+  // Encaissements reçus pendant la période choisie, y compris les anciennes dettes.
   const collectedToday = allSales.reduce((sum, sale) => {
     if (sale.status === "cancelled") return sum;
-    if (Array.isArray(sale.paymentHistory)) {
-      return sum + sale.paymentHistory.reduce((paymentSum, payment) => {
-        return paymentSum + (isToday(payment.paidAt) ? Number(payment.amount || 0) : 0);
-      }, 0);
+    if (Array.isArray(sale.paymentHistory) && sale.paymentHistory.length > 0) {
+      return sum + sale.paymentHistory.reduce((paymentSum, payment) =>
+        paymentSum + (isInSelectedRange(payment.paidAt) ? Number(payment.amount || 0) : 0), 0
+      );
     }
-    return sum + (isToday(sale.offlineCreatedAt || sale.createdAt || sale.paidAt)
+    return sum + (isInSelectedRange(sale.offlineCreatedAt || sale.createdAt || sale.paidAt)
       ? Number(sale.amountReceived ?? sale.cashReceived ?? sale.total ?? 0)
       : 0);
   }, 0);
@@ -480,15 +482,43 @@ function SalesHistory() {
   const outstandingSales = useMemo(() => {
     return allSales.filter((sale) => {
       if (sale.status === "cancelled" || sale.isPendingLocal) return false;
-      const remaining = Number(
-        sale.remainingAmount ??
-        Math.max(0, Number(sale.total || 0) - Number(
-          sale.amountReceived ?? sale.cashReceived ?? (sale.paymentStatus ? 0 : sale.total)
-        ))
-      );
-      return remaining > 0 && ["unpaid", "partial"].includes(sale.paymentStatus);
+      const remaining = getSaleRemainingAmount(sale);
+      return remaining > 0 && ["unpaid", "partial"].includes(String(sale.paymentStatus || "").toLowerCase());
     });
   }, [allSales]);
+
+  // Récupérer la caisse ouverte réellement utilisée par le POS sur cet appareil.
+  const getActiveCashSessionForPayment = async () => {
+    let activeCashier = null;
+    try {
+      activeCashier = JSON.parse(localStorage.getItem("stockManagerActiveCashier") || "null");
+    } catch (error) {
+      console.warn("Session de caisse locale illisible :", error);
+    }
+
+    if (activeCashier?.storeId === storeId && activeCashier?.cashSessionId) {
+      const cashRef = doc(db, "cashSessions", activeCashier.cashSessionId);
+      const cashSnapshot = await getDoc(cashRef);
+      if (cashSnapshot.exists()) {
+        const cashData = cashSnapshot.data();
+        if (cashData.status === "open" && cashData.storeId === storeId &&
+            cashData.userId === activeCashier.userId) {
+          return { id: cashSnapshot.id, ref: cashRef, data: cashData };
+        }
+      }
+    }
+
+    if (!userId) throw new Error("NO_OPEN_CASH");
+    const openCashSnapshot = await getDocsFromServer(query(
+      collection(db, "cashSessions"),
+      where("storeId", "==", storeId),
+      where("userId", "==", userId),
+      where("status", "==", "open")
+    ));
+    if (openCashSnapshot.empty) throw new Error("NO_OPEN_CASH");
+    const cashDoc = openCashSnapshot.docs[0];
+    return { id: cashDoc.id, ref: cashDoc.ref, data: cashDoc.data() };
+  };
 
   // Enregistrer un paiement total ou partiel sur une vente à crédit.
   const recordCustomerPayment = async () => {
@@ -504,58 +534,61 @@ function SalesHistory() {
     }
     setSavingPayment(true);
     try {
-      const openCashSnapshot = await getDocsFromServer(query(
-        collection(db, "cashSessions"),
-        where("storeId", "==", storeId),
-        where("userId", "==", userId),
-        where("status", "==", "open")
-      ));
-      if (openCashSnapshot.empty) throw new Error("NO_OPEN_CASH");
-      const activeCashSessionId = openCashSnapshot.docs[0].id;
+      const activeCash = await getActiveCashSessionForPayment();
       const saleRef = doc(db, "sales", selectedSale.id);
+
       await runTransaction(db, async (transaction) => {
         const saleSnapshot = await transaction.get(saleRef);
+        const cashSnapshot = await transaction.get(activeCash.ref);
         if (!saleSnapshot.exists()) throw new Error("SALE_NOT_FOUND");
+        if (!cashSnapshot.exists() || cashSnapshot.data().status !== "open" ||
+            cashSnapshot.data().storeId !== storeId) throw new Error("NO_OPEN_CASH");
+
         const current = saleSnapshot.data();
         if (current.storeId !== storeId) throw new Error("INVALID_STORE");
         if (current.status === "cancelled") throw new Error("SALE_CANCELLED");
-        const total = Number(current.total || 0);
-        const alreadyReceived = Number(current.amountReceived ?? current.cashReceived ?? 0);
+
+        const total = Math.max(0, Number(current.total || 0));
+        const history = Array.isArray(current.paymentHistory) ? current.paymentHistory : [];
+        const historyTotal = history.reduce((sum, payment) => sum + Math.max(0, Number(payment.amount || 0)), 0);
+        const fieldReceived = Math.max(0, Number(current.amountReceived ?? 0), Number(current.cashReceived ?? 0));
+        let alreadyReceived = Math.min(total, Math.max(fieldReceived, historyTotal));
+        if (String(current.paymentStatus || "").toLowerCase() === "paid") alreadyReceived = total;
         const remaining = Math.max(0, total - alreadyReceived);
+        if (remaining <= 0) throw new Error("ALREADY_PAID");
         if (amount > remaining) throw new Error("PAYMENT_TOO_HIGH");
+
         const nextReceived = alreadyReceived + amount;
         const nextRemaining = Math.max(0, total - nextReceived);
-        const nextStatus = nextRemaining === 0 ? "paid" : "partial";
-        const cashRef = doc(db, "cashSessions", activeCashSessionId);
-        const cashSnapshot = await transaction.get(cashRef);
-        if (!cashSnapshot.exists()) throw new Error("NO_OPEN_CASH");
+        const cashData = cashSnapshot.data();
+
         transaction.update(saleRef, {
           amountReceived: nextReceived,
           remainingAmount: nextRemaining,
-          paymentStatus: nextStatus,
+          paymentStatus: nextRemaining === 0 ? "paid" : "partial",
           paymentMethod: current.paymentMethod === "credit" ? "cash" : (current.paymentMethod || "cash"),
-          paymentHistory: [...(Array.isArray(current.paymentHistory) ? current.paymentHistory : []), {
+          paymentHistory: [...history, {
             amount,
             method: "cash",
             paidAt: new Date().toISOString(),
-            userId,
-            userName,
-            cashSessionId: activeCashSessionId,
+            userId: activeCash.data.userId || userId,
+            userName: activeCash.data.userName || userName,
+            cashSessionId: activeCash.id,
           }],
           lastPaymentAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
-        const cashData = cashSnapshot.data();
-        transaction.update(cashRef, {
+        transaction.update(activeCash.ref, {
           totalSales: Number(cashData.totalSales || 0) + amount,
           updatedAt: serverTimestamp(),
         });
       });
+
       setSelectedSale((current) => current ? {
         ...current,
-        amountReceived: Number(current.amountReceived || 0) + amount,
-        remainingAmount: Math.max(0, Number(current.total || 0) - Number(current.amountReceived || 0) - amount),
-        paymentStatus: Number(current.total || 0) - Number(current.amountReceived || 0) - amount <= 0 ? "paid" : "partial",
+        amountReceived: getSaleReceivedAmount({ ...current, amountReceived: getSaleReceivedAmount(current) + amount }),
+        remainingAmount: Math.max(0, Number(current.total || 0) - getSaleReceivedAmount(current) - amount),
+        paymentStatus: Number(current.total || 0) - getSaleReceivedAmount(current) - amount <= 0 ? "paid" : "partial",
       } : current);
       setPaymentAmount("");
       alert("Paiement client enregistré avec succès.");
@@ -563,12 +596,13 @@ function SalesHistory() {
       console.error("Erreur enregistrement paiement client :", error);
       const messages = {
         SALE_NOT_FOUND: "Cette vente est introuvable.",
-        INVALID_STORE: "Cette vente n'appartient pas à ce magasin.",
+        INVALID_STORE: "Cette vente n'appartient pas à votre magasin.",
         SALE_CANCELLED: "Impossible d'encaisser une vente annulée.",
         PAYMENT_TOO_HIGH: "Le montant dépasse le reste à payer.",
-        NO_OPEN_CASH: "Ouvrez votre caisse avant d'enregistrer un paiement client.",
+        NO_OPEN_CASH: "La caisse active est introuvable ou n'est plus ouverte. Vérifiez la caisse POS.",
+        ALREADY_PAID: "Cette vente est déjà entièrement réglée. Actualisez l'historique.",
       };
-      alert(messages[error.message] || "Impossible d'enregistrer le paiement.");
+      alert(messages[error.message] || `Impossible d'enregistrer le paiement. ${error.code ? `[${error.code}] ` : ""}${error.message || "Erreur inconnue"}`);
     } finally {
       setSavingPayment(false);
     }
@@ -1315,7 +1349,7 @@ function SalesHistory() {
 
           <p>
 
-            Toutes les ventes du magasin aujourd'hui
+            Consultez les ventes d’un jour précis ou d’une période passée.
 
           </p>
 
@@ -1331,7 +1365,7 @@ function SalesHistory() {
 
           <div className={styles.summaryCard}>
 
-            <span>Ventes</span>
+            <span>Ventes de la période</span>
 
             <strong>{activeSales.length}</strong>
 
@@ -1341,7 +1375,7 @@ function SalesHistory() {
 
           <div className={styles.summaryCard}>
 
-            <span>Total vendu</span>
+            <span>Total vendu sur la période</span>
 
             <strong>{formatMoney(totalToday)}</strong>
 
@@ -1350,13 +1384,13 @@ function SalesHistory() {
 
 
           <div className={styles.summaryCard}>
-            <span>Montant encaissé</span>
+            <span>Montant encaissé sur la période</span>
             <strong>{formatMoney(collectedToday)}</strong>
           </div>
 
           <div className={styles.summaryCard}>
 
-            <span>Annulées</span>
+            <span>Ventes annulées</span>
 
             <strong>{cancelledSales.length}</strong>
 
@@ -1368,13 +1402,29 @@ function SalesHistory() {
 
         <section className={styles.salesSection}>
 
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginBottom: 16 }}>
+            {[{ id: "today", label: "Aujourd’hui" }, { id: "yesterday", label: "Hier" }, { id: "last7", label: "7 derniers jours" }].map((item) => (
+              <button key={item.id} type="button" onClick={() => setQuickDateRange(item.id)} aria-pressed={datePreset === item.id} style={{ padding: "9px 13px", borderRadius: 8, border: "1px solid #cbd5e1", background: datePreset === item.id ? "#1d4ed8" : "#fff", color: datePreset === item.id ? "#fff" : "#1e293b", fontWeight: 700, cursor: "pointer" }}>{item.label}</button>
+            ))}
+          </div>
+          <div style={{ display: "flex", flexWrap: "wrap", alignItems: "end", gap: 12, padding: 14, marginBottom: 18, background: "#f8fafc", border: "1px solid #e2e8f0", borderRadius: 12 }}>
+            <label style={{ display: "grid", gap: 5, fontSize: 13, fontWeight: 700, color: "#334155" }}>Du
+              <input type="date" value={dateFrom} max={dateTo || undefined} onChange={(event) => { setDateFrom(event.target.value); setDatePreset("custom"); }} style={{ padding: 10, border: "1px solid #cbd5e1", borderRadius: 8, background: "#fff" }} />
+            </label>
+            <label style={{ display: "grid", gap: 5, fontSize: 13, fontWeight: 700, color: "#334155" }}>Au
+              <input type="date" value={dateTo} min={dateFrom || undefined} onChange={(event) => { setDateTo(event.target.value); setDatePreset("custom"); }} style={{ padding: 10, border: "1px solid #cbd5e1", borderRadius: 8, background: "#fff" }} />
+            </label>
+            <button type="button" onClick={() => setQuickDateRange("today")} style={{ padding: "10px 14px", border: 0, borderRadius: 8, background: "#e2e8f0", color: "#1e293b", fontWeight: 700, cursor: "pointer" }}>Réinitialiser</button>
+          </div>
+          {dateFrom && dateTo && dateFrom > dateTo && <p role="alert" style={{ color: "#b91c1c" }}>La date de début doit être antérieure ou égale à la date de fin.</p>}
+
           <div className={styles.sectionHeader}>
 
             <div>
 
               <h2>
 
-                Ventes du jour
+                Historique des ventes
 
               </h2>
 
@@ -1382,7 +1432,7 @@ function SalesHistory() {
 
               <p>
 
-                Cliquez sur une vente pour voir son détail.
+                Cliquez sur une vente pour voir son détail ou l’annuler si nécessaire.
 
               </p>
 
@@ -1390,7 +1440,7 @@ function SalesHistory() {
 
 
 
-            <span>{todaySales.length} vente(s)</span>
+            <span>{periodSales.length} vente(s)</span>
 
           </div>
 
@@ -1404,11 +1454,11 @@ function SalesHistory() {
 
             </div>
 
-          ) : todaySales.length === 0 ? (
+          ) : periodSales.length === 0 ? (
 
             <div className={styles.message}>
 
-              Aucune vente aujourd'hui.
+              Aucune vente pour la période sélectionnée.
 
             </div>
 
@@ -1416,7 +1466,7 @@ function SalesHistory() {
 
             <div className={styles.salesList}>
 
-              {todaySales.map((sale) => {
+              {periodSales.map((sale) => {
 
                 const articleCount = Array.isArray(sale.items)
 
@@ -1452,7 +1502,7 @@ function SalesHistory() {
 
                     }`}
 
-                    onClick={() => setSelectedSale(sale)}
+                    onClick={() => setSelectedSale({ ...sale, amountReceived: getSaleReceivedAmount(sale), remainingAmount: getSaleRemainingAmount(sale) })}
 
                   >
 
@@ -1589,15 +1639,14 @@ function SalesHistory() {
             <div className={styles.salesList}>
               {outstandingSales.map((sale) => {
                 const remaining = Number(
-                  sale.remainingAmount ??
-                  Math.max(0, Number(sale.total || 0) - Number(sale.amountReceived || 0))
+                  getSaleRemainingAmount(sale)
                 );
                 return (
                   <button
                     type="button"
                     key={sale.id}
                     className={styles.saleCard}
-                    onClick={() => { setSelectedSale(sale); setPaymentAmount(""); }}
+                    onClick={() => { setSelectedSale({ ...sale, amountReceived: getSaleReceivedAmount(sale), remainingAmount: getSaleRemainingAmount(sale) }); setPaymentAmount(""); }}
                   >
                     <div className={styles.saleTop}>
                       <div>

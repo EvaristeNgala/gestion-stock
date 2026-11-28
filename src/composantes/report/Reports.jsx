@@ -25,6 +25,23 @@ import styles from "./reports.module.css";
 
 
 
+// Même règle de calcul des dettes que le Dashboard : les paiements historiques
+// sont pris en compte même si remainingAmount n'a pas été actualisé sur un ancien document.
+const getSaleReceivedAmount = (sale) => {
+  const total = Math.max(0, Number(sale?.total || 0));
+  const historyTotal = (Array.isArray(sale?.paymentHistory) ? sale.paymentHistory : [])
+    .reduce((sum, payment) => sum + Math.max(0, Number(payment?.amount || 0)), 0);
+  const receivedFields = [sale?.amountReceived, sale?.cashReceived]
+    .filter((value) => value !== undefined && value !== null && Number.isFinite(Number(value)))
+    .map(Number);
+  let received = Math.max(historyTotal, ...receivedFields, 0);
+  if (String(sale?.paymentStatus || '').toLowerCase() === 'paid') received = Math.max(received, total);
+  return Math.min(total, Math.max(0, received));
+};
+
+const getSaleRemainingAmount = (sale) =>
+  Math.max(0, Number(sale?.total || 0) - getSaleReceivedAmount(sale));
+
 function Reports() {
   const navigate = useNavigate();
 
@@ -847,27 +864,19 @@ const filteredSales = useMemo(() => {
   const salesCollected = collectionBreakdown.sales;
   const debtCollected = collectionBreakdown.debts;
 
-  // Dette encore due aujourd'hui sur les ventes créées pendant la période.
-  // Elle baisse automatiquement lorsqu'un paiement est enregistré plus tard.
+  // Total des dettes encore ouvertes sur l'ensemble du magasin, comme dans le Dashboard.
+  // Ce chiffre ne dépend pas du filtre de date des ventes : une dette ancienne reste due
+  // jusqu'à son règlement. Le filtre employé reste appliqué lorsque l'admin en sélectionne un.
   const totalOutstanding = useMemo(() => {
-    return filteredSales.reduce((total, sale) => {
-      if (sale.status === "cancelled") return total;
-      const saleTotal = Math.max(0, Number(sale.total || 0));
-      const history = Array.isArray(sale.paymentHistory) ? sale.paymentHistory : [];
-      const hasReceived = sale.amountReceived !== undefined && sale.amountReceived !== null;
-      const hasCashReceived = sale.cashReceived !== undefined && sale.cashReceived !== null;
-      const status = String(sale.paymentStatus || "").toLowerCase();
-      let received = 0;
-      if (hasReceived || hasCashReceived) {
-        received = Number(hasReceived ? sale.amountReceived : sale.cashReceived);
-      } else if (history.length) {
-        received = history.reduce((sum, payment) => sum + Number(payment.amount || 0), 0);
-      } else if (status !== "unpaid" && status !== "partial") {
-        received = saleTotal;
-      }
-      return total + Math.max(0, saleTotal - received);
+    return allSales.reduce((total, sale) => {
+      if (sale.status === "cancelled" || sale.status === "pending_sync") return total;
+      if (isAdmin && selectedEmployeeId !== "all" && sale.userId !== selectedEmployeeId) return total;
+      const remaining = getSaleRemainingAmount(sale);
+      if (remaining <= 0) return total;
+      if (!["unpaid", "partial"].includes(String(sale.paymentStatus || "").toLowerCase())) return total;
+      return total + remaining;
     }, 0);
-  }, [filteredSales]);
+  }, [allSales, isAdmin, selectedEmployeeId]);
 
 
   // =========================================================
@@ -891,7 +900,10 @@ const filteredSales = useMemo(() => {
       const mixGroups = new Map();
 
       sale.items.forEach((item, index) => {
-        if (!item.mixGroupId || item.mixFormat !== "paquet" || item.mixTotalPrice == null) return;
+        // Ne retraiter que les anciens mélanges qui stockaient un prix global.
+        // Les nouveaux mélanges enregistrent déjà le prix spécial par paquet
+        // et le lineTotal exact de chaque produit.
+        if (!item.mixGroupId || item.mixFormat !== "paquet" || item.mixTotalPrice == null || item.mixPricingModel === "per-package") return;
         if (!mixGroups.has(item.mixGroupId)) mixGroups.set(item.mixGroupId, []);
         mixGroups.get(item.mixGroupId).push({ item, index });
       });
@@ -1788,10 +1800,10 @@ const filteredSales = useMemo(() => {
 
         <div className={styles.statCard}>
           <div>
-            <span>Dettes restantes sur les ventes de la période</span>
+            <span>Total des dettes encore ouvertes</span>
             <strong>{formatMoney(totalOutstanding)}</strong>
             <small style={{ display: "block", marginTop: 5, color: "#64748b", fontSize: 11 }}>
-              Solde encore dû aujourd'hui pour ces ventes. Il diminue lorsqu'un client paie plus tard.
+              Total des soldes encore dus sur toutes les ventes du magasin, y compris les anciennes dettes.
             </small>
           </div>
         </div>
