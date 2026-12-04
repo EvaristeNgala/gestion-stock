@@ -1,5 +1,5 @@
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 
 import {
@@ -35,6 +35,20 @@ function Produit() {
 
   const [products, setProducts] = useState([]);
   const [loading, setLoading] = useState(true);
+
+  // L'en-tête reste transparent au repos et reçoit une bande pleine largeur au scroll.
+  const [isHeaderScrolled, setIsHeaderScrolled] = useState(false);
+  const headerRef = useRef(null);
+
+  useEffect(() => {
+    const handleScroll = () => {
+      setIsHeaderScrolled(window.scrollY > 12);
+    };
+
+    handleScroll();
+    window.addEventListener("scroll", handleScroll, { passive: true });
+    return () => window.removeEventListener("scroll", handleScroll);
+  }, []);
 
   // ==============================
   // RÉCUPÉRER LA SESSION
@@ -313,31 +327,53 @@ function Produit() {
           HEADER
       =========================== */}
 
-      <header className={styles.header}>
-
+      <header
+        ref={headerRef}
+        className={styles.header}
+        style={{
+          position: isHeaderScrolled ? "fixed" : "relative",
+          top: isHeaderScrolled ? 0 : "auto",
+          left: isHeaderScrolled ? 0 : "auto",
+          right: isHeaderScrolled ? 0 : "auto",
+          width: isHeaderScrolled ? "100%" : "auto",
+          zIndex: 1000,
+          boxSizing: "border-box",
+          background: isHeaderScrolled ? "#ffffff" : "transparent",
+          boxShadow: isHeaderScrolled
+            ? "0 6px 22px rgba(15, 23, 42, 0.09)"
+            : "none",
+          borderBottom: isHeaderScrolled
+            ? "1px solid rgba(15, 23, 42, 0.06)"
+            : "none",
+          transition:
+            "background 180ms ease, box-shadow 180ms ease, border-color 180ms ease",
+        }}
+      >
         <button
           className={styles.backButton}
-          onClick={() =>
-            navigate("/dashboard")
-          }
+          onClick={() => navigate("/dashboard")}
         >
           ←
         </button>
 
-        <h1>
-          Produits
-        </h1>
+        <h1>Produits</h1>
 
         <button
-          onClick={() =>
-            navigate("/Addproducts")
-          }
+          onClick={() => navigate("/Addproducts")}
           className={styles.addButton}
         >
           +
         </button>
-
       </header>
+      {isHeaderScrolled && (
+        <div
+          aria-hidden="true"
+          style={{
+            height: headerRef.current?.offsetHeight || 76,
+            width: "100%",
+          }}
+        />
+      )}
 
             {/* RECHERCHE + FILTRE PAR CATÉGORIE */}
       <div className={styles.filtersRow}>

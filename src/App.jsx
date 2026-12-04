@@ -1,28 +1,38 @@
 
 import { useEffect, useState } from "react";
-import { Routes, Route, useLocation, Navigate } from "react-router-dom";
+import {
+  Routes,
+  Route,
+  useLocation,
+  Navigate,
+} from "react-router-dom";
 import { Capacitor } from "@capacitor/core";
 
 import Produit from "./composantes/produit/produit";
 import AddProduct from "./composantes/produit/AddProduct";
 import Stock from "./composantes/stock/stock";
 import Ajustement from "./composantes/stock/Ajustement";
+import StockHistory from "./composantes/stock/StockHistory";
+import GestionPertes from "./composantes/stock/GestionPertes";
+
 import POS from "./composantes/pos/pos";
 import Reports from "./composantes/report/Reports";
 import Settings from "./composantes/setteing/Settings";
 import CreateStore from "./composantes/CreateStore";
 import Employees from "./composantes/employe/Employees";
 import ProtectedRoute from "./components/ProtectedRoute";
-import SalesHistory from "./composantes/pos/SalesHistory";
+
 import Expenses from "./composantes/pos/Expenses";
 import CashClosing from "./composantes/pos/CashClosing";
 import ProductDetails from "./composantes/produit/ProductDetails";
 import Calendar from "./composantes/calendror/Calendar";
 import CashHistory from "./composantes/Cashhistory/CashHistory";
+
 import Home from "./composantes/home";
 import Dashboard from "./composantes/dashboard";
 import PosDeviceLogin from "./composantes/pos/PosDeviceLogin";
 import PosPin from "./composantes/pos/PosPin";
+import SalesHistory from "./composantes/pos/salesHistory";
 
 const guard = (element, permission) => (
   <ProtectedRoute permission={permission}>
@@ -32,6 +42,7 @@ const guard = (element, permission) => (
 
 const native = Capacitor.isNativePlatform();
 
+// Mémorisation de la dernière page visitée
 function RememberLastPage() {
   const location = useLocation();
 
@@ -39,14 +50,18 @@ function RememberLastPage() {
     if (
       native ||
       ["/", "/create-store", "/pin"].includes(location.pathname)
-    ) return;
+    ) {
+      return;
+    }
 
     try {
       const session = JSON.parse(
         localStorage.getItem("storeSession") || "null"
       );
 
-      if (!session?.storeId || !(session.uid || session.userId)) return;
+      if (!session?.storeId || !(session.uid || session.userId)) {
+        return;
+      }
 
       localStorage.setItem(
         `stockManagerLastPage:${session.storeId}:${session.uid || session.userId}`,
@@ -56,6 +71,17 @@ function RememberLastPage() {
       console.warn("Mémorisation impossible", error);
     }
   }, [location.pathname, location.search]);
+
+  return null;
+}
+
+// Surveillance temporaire des changements de route
+function RouteLogger() {
+  const location = useLocation();
+
+  useEffect(() => {
+    console.log("[ROUTE ACTUELLE]", location.pathname);
+  }, [location.pathname]);
 
   return null;
 }
@@ -72,6 +98,7 @@ function App() {
   // Mémoire vive uniquement : au redémarrage Android, PIN obligatoire.
   const [unlocked, setUnlocked] = useState(false);
 
+  // ROUTES APPLICATION ANDROID (NATIVE)
   if (native) {
     return (
       <Routes>
@@ -149,16 +176,17 @@ function App() {
     );
   }
 
+  // ROUTES APPLICATION WEB
   return (
     <>
       <RememberLastPage />
+      <RouteLogger />
 
       <Routes>
         <Route path="/" element={<Home />} />
 
         <Route path="/create-store" element={<CreateStore />} />
 
-        {/* Page PIN pour le verrouillage et le déverrouillage */}
         <Route
           path="/pin"
           element={
@@ -171,9 +199,20 @@ function App() {
 
         <Route path="/dashboard" element={guard(<Dashboard />)} />
 
-        <Route path="/products" element={guard(<Produit />, "products")} />
+        <Route
+          path="/stock-losses"
+          element={guard(<GestionPertes />, "stock")}
+        />
 
-        <Route path="/Addproducts" element={guard(<AddProduct />, "products")} />
+        <Route
+          path="/products"
+          element={guard(<Produit />, "products")}
+        />
+
+        <Route
+          path="/Addproducts"
+          element={guard(<AddProduct />, "products")}
+        />
 
         <Route
           path="/products/:productId/edit"
@@ -185,18 +224,35 @@ function App() {
           element={guard(<ProductDetails />, "products")}
         />
 
-        <Route path="/stock" element={guard(<Stock />, "stock")} />
+        <Route
+          path="/stock"
+          element={guard(<Stock />, "stock")}
+        />
 
         <Route
           path="/stock/adjustment"
           element={guard(<Ajustement />, "stockAdjustment")}
         />
 
-        <Route path="/pos" element={guard(<POS />, "pos")} />
+        <Route
+          path="/stock-history"
+          element={guard(<StockHistory />, "stock")}
+        />
 
-        <Route path="/reports" element={guard(<Reports />, "reports")} />
+        <Route
+          path="/pos"
+          element={guard(<POS />, "pos")}
+        />
 
-        <Route path="/settings" element={guard(<Settings />, "settings")} />
+        <Route
+          path="/reports"
+          element={guard(<Reports />, "reports")}
+        />
+
+        <Route
+          path="/settings"
+          element={guard(<Settings />, "settings")}
+        />
 
         <Route
           path="/settings/employees"
@@ -208,14 +264,20 @@ function App() {
           element={guard(<SalesHistory />, "sales")}
         />
 
-        <Route path="/expenses" element={guard(<Expenses />, "expenses")} />
+        <Route
+          path="/expenses"
+          element={guard(<Expenses />, "expenses")}
+        />
 
         <Route
           path="/cash-closing"
           element={guard(<CashClosing />, "pos")}
         />
 
-        <Route path="/calendar" element={guard(<Calendar />, "calendar")} />
+        <Route
+          path="/calendar"
+          element={guard(<Calendar />, "calendar")}
+        />
 
         <Route
           path="/cash-history"

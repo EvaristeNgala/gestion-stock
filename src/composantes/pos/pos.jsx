@@ -112,6 +112,8 @@ const POS_INACTIVITY_TIME = 5 * 60 * 1000;
   const [mixNotice, setMixNotice] = useState("");
   // Nombre de paquets que le mélange doit contenir (ex. 11 ou 6).
   const [mixTargetQuantity, setMixTargetQuantity] = useState(11);
+  const [mixTargetDraft, setMixTargetDraft] = useState("11");
+  const [mixQuantityDrafts, setMixQuantityDrafts] = useState({});
 
   // Produit actuellement sélectionné
   // pour la modal des variantes
@@ -166,7 +168,7 @@ const POS_INACTIVITY_TIME = 5 * 60 * 1000;
   const [ticketStep, setTicketStep] = useState("ticket");
   const [cashReceived, setCashReceived] = useState("");
   const [showCreditForm, setShowCreditForm] = useState(false);
-  const [creditCustomerName, setCreditCustomerName] = useState("");
+  const [ticketCustomerName, setTicketCustomerName] = useState("");
   const [creditCustomerPhone, setCreditCustomerPhone] = useState("");
   const [lastSale, setLastSale] = useState(null);
   const [savingTicket, setSavingTicket] = useState(false);
@@ -521,14 +523,14 @@ useEffect(() => {
 // VERROUILLER LE POS
 // ==============================
 
-const lockPOS = () => {
+// Enregistre une demande de verrouillage et sauvegarde le ticket en cours.
+// Cette même demande sera utilisée par la page PIN au prochain accès au POS.
+const savePosUnlockRequest = () => {
   if (!cashSession?.id || !cashSession?.userId || !storeId) {
-    alert("Aucune caisse ouverte à verrouiller.");
-    return;
+    return false;
   }
 
   try {
-    // Sauvegarde immédiate : ne pas dépendre du prochain rendu React.
     if (pendingTicketStorageKey) {
       localStorage.setItem(
         pendingTicketStorageKey,
@@ -550,21 +552,148 @@ const lockPOS = () => {
       })
     );
 
-    setShowPosMenu(false);
-    onLock?.();
-    navigate("/pin", { replace: true });
+    return true;
   } catch (error) {
-    console.error("Erreur verrouillage POS :", error);
-    alert("Impossible de verrouiller le POS.");
+    console.error("Erreur sauvegarde verrouillage POS :", error);
+    return false;
   }
 };
+
+// Quitter le POS : la page demandée s'ouvre normalement, mais le prochain
+// retour au POS exigera le PIN du caissier.
+const leavingPosRef = useRef(false);
+
+const navigateAwayFromPOS = (path) => {
+  // Le verrouillage par PIN au changement de page est réservé à l'APK.
+  if (Capacitor.isNativePlatform() && cashSession?.id) {
+    const saved = savePosUnlockRequest();
+    if (!saved) {
+      alert("Impossible de sécuriser le POS. Réessayez.");
+      return;
+    }
+    leavingPosRef.current = true;
+    onLock?.();
+  }
+
+  setShowPosMenu(false);
+  navigate(path);
+};
+
+const lockPOS = () => {
+  // Sur le Web, le POS reste accessible sans verrouillage PIN.
+  if (!Capacitor.isNativePlatform()) return;
+
+  if (!cashSession?.id || !cashSession?.userId || !storeId) {
+    alert("Aucune caisse ouverte à verrouiller.");
+    return;
+  }
+
+  if (!savePosUnlockRequest()) {
+    alert("Impossible de verrouiller le POS.");
+    return;
+  }
+
+  leavingPosRef.current = true;
+  setShowPosMenu(false);
+  onLock?.();
+  navigate("/pin", { replace: true });
+};
+
+// Au retour sur le POS, une demande de verrouillage laissée sur cet appareil
+// force l'affichage de la page PIN avant de reprendre les ventes.
+const checkingReturnLockRef = useRef(false);
+
+useEffect(() => {
+  // Les demandes de déverrouillage PIN ne concernent que l'APK.
+  // On efface aussi une éventuelle ancienne demande créée sur le Web.
+  if (!Capacitor.isNativePlatform()) {
+    localStorage.removeItem(POS_UNLOCK_REQUEST_KEY);
+    return;
+  }
+
+  if (
+    !cashSession?.id ||
+    !storeId ||
+    !userId ||
+    cashLoading ||
+    leavingPosRef.current ||
+    checkingReturnLockRef.current
+  ) return;
+
+  try {
+    const request = JSON.parse(
+      localStorage.getItem(POS_UNLOCK_REQUEST_KEY) || "null"
+    );
+
+    const mustUnlock =
+      request?.storeId === storeId &&
+      request?.userId === userId &&
+      request?.cashSessionId === cashSession.id;
+
+    if (mustUnlock) {
+      checkingReturnLockRef.current = true;
+      onLock?.();
+      navigate("/pin", { replace: true });
+    }
+  } catch (error) {
+    console.error("Vérification du verrouillage au retour impossible :", error);
+  }
+}, [cashSession?.id, storeId, userId, cashLoading, navigate, onLock]);
+
+// Si l'utilisateur quitte l'application ou passe sur une autre application,
+// on sauvegarde le verrouillage. Au retour, il devra saisir son PIN.
+useEffect(() => {
+  // Le verrouillage en arrière-plan est réservé à l'APK.
+  // F5 sur le Web ne déclenchera donc plus de demande de PIN.
+  if (!Capacitor.isNativePlatform() || !cashSession?.id) return;
+
+  const handlePageHide = () => {
+    savePosUnlockRequest();
+  };
+
+  const handleVisibilityChange = () => {
+    if (document.visibilityState === "hidden") {
+      savePosUnlockRequest();
+      return;
+    }
+
+    if (document.visibilityState === "visible") {
+      try {
+        const request = JSON.parse(
+          localStorage.getItem(POS_UNLOCK_REQUEST_KEY) || "null"
+        );
+
+        if (
+          request?.storeId === storeId &&
+          request?.userId === userId &&
+          request?.cashSessionId === cashSession.id
+        ) {
+          checkingReturnLockRef.current = true;
+          onLock?.();
+          navigate("/pin", { replace: true });
+        }
+      } catch (error) {
+        console.error("Vérification du retour dans l'application impossible :", error);
+      }
+    }
+  };
+
+  window.addEventListener("pagehide", handlePageHide);
+  document.addEventListener("visibilitychange", handleVisibilityChange);
+
+  return () => {
+    window.removeEventListener("pagehide", handlePageHide);
+    document.removeEventListener("visibilitychange", handleVisibilityChange);
+  };
+}, [cashSession?.id, cashSession?.userId, storeId, userId, navigate, onLock]);
 
 // ==============================
 // VERROUILLAGE AUTOMATIQUE
 // ==============================
 
 useEffect(() => {
-  if (!cashSession?.id) return;
+  // Le verrouillage après 5 minutes d'inactivité est réservé à l'APK.
+  if (!Capacitor.isNativePlatform() || !cashSession?.id) return;
 
   let inactivityTimer = null;
 
@@ -1042,6 +1171,8 @@ useEffect(() => {
     setMixSelection({});
     setMixNotice("");
     setMixTargetQuantity(11);
+    setMixTargetDraft("11");
+    setMixQuantityDrafts({});
     setShowMixModal(true);
   };
 
@@ -1080,6 +1211,11 @@ useEffect(() => {
         delete next[product.id];
         return next;
       });
+      setMixQuantityDrafts((current) => {
+        const next = { ...current };
+        delete next[product.id];
+        return next;
+      });
       setMixNotice("");
       return;
     }
@@ -1091,6 +1227,7 @@ useEffect(() => {
     }
 
     setMixSelection((current) => ({ ...current, [product.id]: 1 }));
+    setMixQuantityDrafts((current) => ({ ...current, [product.id]: "1" }));
     setMixNotice("");
   };
 
@@ -1184,6 +1321,23 @@ useEffect(() => {
     setMixSearch("");
     setMixNotice("");
   };
+
+  // Nombres de paquets réellement proposés par les variantes du magasin.
+  // Ils alimentent les suggestions du champ de recherche numérique.
+  const mixTargetSuggestions = [...new Set(
+    products.flatMap((product) =>
+      getValidVariants(product)
+        .filter((variant) => {
+          const packageCount = getPackageCountFromVariant(variant);
+          const stockConversion = Number(variant.quantity || 0);
+          return packageCount >= 2
+            && stockConversion > 0
+            && Number.isInteger(stockConversion / packageCount)
+            && Number(variant.price || 0) > 0;
+        })
+        .map((variant) => getPackageCountFromVariant(variant))
+    )
+  )].sort((a, b) => a - b);
 
   const mixProducts = products.filter((product) => {
     if (product.isActive === false) return false;
@@ -1664,7 +1818,7 @@ useEffect(() => {
     setTicketStep("ticket");
     setCashReceived("");
     setShowCreditForm(false);
-    setCreditCustomerName("");
+    setTicketCustomerName("");
     setCreditCustomerPhone("");
     setLastSale(null);
     setShowTicket(true);
@@ -1761,7 +1915,9 @@ if (!cashSession?.id) {
     return false;
   }
 
-  if (creditCustomer && !String(creditCustomer.name || "").trim()) {
+  const saleCustomerName = String(ticketCustomerName || "").trim();
+
+  if (creditCustomer && !saleCustomerName) {
     alert("Le nom du client est obligatoire pour une vente non encaissée.");
     return false;
   }
@@ -1941,7 +2097,7 @@ if (!cashSession?.id) {
       profit: totalProfit,
 
       paymentMethod: creditCustomer ? "credit" : "cash",
-      customerName: creditCustomer ? String(creditCustomer.name).trim() : "",
+      customerName: saleCustomerName,
       customerPhone: creditCustomer ? String(creditCustomer.phone || "").trim() : "",
       amountReceived: initialCollected,
       remainingAmount,
@@ -2008,7 +2164,7 @@ if (!cashSession?.id) {
       total,
       received: initialCollected,
       changeAmount,
-      customerName: creditCustomer?.name || "",
+      customerName: saleCustomerName,
       remainingAmount,
       paymentStatus: creditCustomer ? "unpaid" : "paid",
 
@@ -2021,8 +2177,11 @@ if (!cashSession?.id) {
       offlineSaleId,
     });
 
+    // La vente est enregistrée : vider immédiatement le panier.
+    // Le reçu conserve ses propres copies des articles et du nom du client.
+    setTicket([]);
+    setTicketCustomerName("");
     setShowCreditForm(false);
-    setCreditCustomerName("");
     setCreditCustomerPhone("");
     setTicketStep("receipt");
 
@@ -2458,7 +2617,7 @@ useEffect(() => {
 
   const handleCreditSale = async () => {
     if (paying) return;
-    const name = creditCustomerName.trim();
+    const name = ticketCustomerName.trim();
     if (!name) {
       alert("Veuillez saisir le nom du client.");
       return;
@@ -2476,7 +2635,7 @@ useEffect(() => {
     setTicket([]);
     setCashReceived("");
     setShowCreditForm(false);
-    setCreditCustomerName("");
+    setTicketCustomerName("");
     setCreditCustomerPhone("");
     setLastSale(null);
     setTicketStep("ticket");
@@ -3016,7 +3175,7 @@ useEffect(() => {
       <button
         type="button"
         onClick={() =>
-          navigate("/sales-history")
+          navigateAwayFromPOS("/sales-history")
         }
       >
 
@@ -3030,7 +3189,7 @@ useEffect(() => {
       <button
         type="button"
         onClick={() =>
-          navigate("/expenses")
+          navigateAwayFromPOS("/expenses")
         }
       >
 
@@ -3059,7 +3218,7 @@ useEffect(() => {
             alert("Une connexion Internet est nécessaire pour clôturer la caisse.");
             return;
           }
-          navigate("/cash-closing");
+          navigateAwayFromPOS("/cash-closing");
         }}
       >
 
@@ -3077,7 +3236,7 @@ useEffect(() => {
         <div><strong>Se déconnecter du magasin</strong><small>Retour à la connexion email / mot de passe</small></div>
       </button>}
 
-  <button
+  {Capacitor.isNativePlatform() && <button
   type="button"
   onClick={lockPOS}
 >
@@ -3090,7 +3249,7 @@ useEffect(() => {
       Sécuriser temporairement la caisse
     </small>
   </div>
-</button>
+</button>}
     </div>
   )}
 </div>
@@ -3202,7 +3361,7 @@ useEffect(() => {
           }
         type="button"
         onClick={() =>
-          navigate("/cash-closing")
+          navigateAwayFromPOS("/cash-closing")
         }
       >
 Clôture de caisse
@@ -3543,17 +3702,45 @@ Clôture de caisse
                   type="number"
                   min="2"
                   step="1"
-                  value={mixTargetQuantity}
+                  value={mixTargetDraft}
+                  list="mix-target-suggestions"
                   onChange={(event) => {
-                    setMixTargetQuantity(Math.max(2, Math.floor(Number(event.target.value) || 2)));
+                    const value = event.target.value;
+                    setMixTargetDraft(value);
+                    // Mettre à jour les produits proposés dès la saisie du nombre.
+                    // On efface les anciennes sélections, car elles correspondent
+                    // potentiellement à une autre taille d'offre.
+                    if (/^\d+$/.test(value) && Number(value) >= 2) {
+                      const nextTarget = Math.floor(Number(value));
+                      if (nextTarget !== mixTargetQuantity) {
+                        setMixTargetQuantity(nextTarget);
+                        setMixSelection({});
+                        setMixQuantityDrafts({});
+                        setMixNotice("");
+                      }
+                    }
+                  }}
+                  onBlur={() => {
+                    const nextTarget = Math.max(2, Math.floor(Number(mixTargetDraft) || 2));
+                    setMixTargetQuantity(nextTarget);
+                    setMixTargetDraft(String(nextTarget));
                     setMixSelection({});
+                    setMixQuantityDrafts({});
                     setMixNotice("");
+                  }}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter") event.currentTarget.blur();
                   }}
                   style={{ width: "100%", boxSizing: "border-box", padding: 11, border: "1px solid #cbd5e1", borderRadius: 8 }}
                 />
+                <datalist id="mix-target-suggestions">
+                  {mixTargetSuggestions.map((count) => (
+                    <option key={count} value={count} />
+                  ))}
+                </datalist>
               </label>
               <p style={{ fontSize: 12, color: "#64748b", margin: 0 }}>
-                Le système recherche les offres correspondant à ce nombre de paquets. Par exemple, 11 paquets correspondent à 132 bouteilles si la variante est enregistrée ainsi. Les produits proposés doivent avoir le même prix d'offre.
+                Saisissez le nombre de paquets ou choisissez une suggestion. Les produits compatibles s'affichent automatiquement. Par exemple, 11 paquets correspondent à 132 bouteilles si la variante est enregistrée ainsi. Les produits proposés doivent avoir le même prix d'offre.
               </p>
             </div>
 
@@ -3613,10 +3800,25 @@ Clôture de caisse
                         type="number"
                         min="1"
                         max={maxQuantity}
-                        value={mixSelection[product.id]}
-                        onChange={(event) => updateMixQuantity(product.id, event.target.value)}
+                        value={mixQuantityDrafts[product.id] ?? String(mixSelection[product.id] ?? 1)}
+                        onChange={(event) => setMixQuantityDrafts((current) => ({ ...current, [product.id]: event.target.value }))}
+                        onBlur={() => {
+                          const draft = mixQuantityDrafts[product.id];
+                          updateMixQuantity(product.id, draft);
+                          const productQuantity = products.find((item) => item.id === product.id);
+                          const productOption = productQuantity && getMixSaleOption(productQuantity, "paquet", mixTargetQuantity);
+                          const packageCountForStock = getPackageCountFromVariant(productOption);
+                          const conversionForStock = packageCountForStock > 0 ? Number(productOption?.quantity || 0) / packageCountForStock : 0;
+                          const alreadyUsed = ticket.filter((item) => item.productId === product.id).reduce((sum, item) => sum + Number(item.quantity || 0) * Number(item.variantQuantity || 1), 0);
+                          const maxForStock = conversionForStock > 0 ? Math.floor(Math.max(0, Number(productQuantity?.stock || 0) - alreadyUsed) / conversionForStock) : 1;
+                          const normalized = Math.min(maxForStock, Math.max(1, Math.floor(Number(draft) || 1)));
+                          setMixQuantityDrafts((current) => ({ ...current, [product.id]: String(normalized) }));
+                        }}
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter") event.currentTarget.blur();
+                        }}
                         onClick={(event) => event.stopPropagation()}
-                        style={{ width: 68, padding: 8, border: "1px solid #cbd5e1", borderRadius: 8 }}
+                        style={{ width: 76, minWidth: 76, padding: 8, border: "1px solid #cbd5e1", borderRadius: 8, textAlign: "center" }}
                       />
                     )}
                   </div>
@@ -4190,6 +4392,19 @@ Clôture de caisse
                 </div>
 
                 <div className={styles.paymentStepContent}>
+                  <label style={{ display: "block", margin: "0 0 16px", padding: "0 2px" }}>
+                    <span style={{ display: "block", marginBottom: 6, fontWeight: 600 }}>
+                      Nom du client (facultatif pour espèces, obligatoire pour vente non encaissée)
+                    </span>
+                    <input
+                      type="text"
+                      value={ticketCustomerName}
+                      onChange={(e) => setTicketCustomerName(e.target.value)}
+                      placeholder="Saisir le nom du client"
+                      style={{ width: "100%", boxSizing: "border-box", padding: "11px 12px", border: "1px solid #cbd5e1", borderRadius: 8, font: "inherit" }}
+                    />
+                  </label>
+
                   <div className={styles.paymentTotalBlock}>
                     <strong>{total.toLocaleString("fr-FR")} FC</strong>
                     <span>Montant total</span>
@@ -4248,16 +4463,15 @@ Clôture de caisse
                   {showCreditForm && (
                     <div style={{ marginTop: 14, padding: 14, border: "1px solid #dbe3ef", borderRadius: 12, background: "#f8fafc" }}>
                       <strong>Informations du client</strong>
-                      <label style={{ display: "block", marginTop: 10 }}>
-                        <span>Nom du client *</span>
-                        <input type="text" value={creditCustomerName} onChange={(e) => setCreditCustomerName(e.target.value)} placeholder="Nom complet du client" />
-                      </label>
+                      <p style={{ margin: "6px 0 10px", color: "#475569", fontSize: 13 }}>
+                        La dette sera enregistrée au nom indiqué ci-dessus : {ticketCustomerName.trim() || "nom obligatoire"}.
+                      </p>
                       <label style={{ display: "block", marginTop: 10 }}>
                         <span>Téléphone (facultatif)</span>
                         <input type="tel" value={creditCustomerPhone} onChange={(e) => setCreditCustomerPhone(e.target.value)} placeholder="Numéro de téléphone" />
                       </label>
                       <p style={{ margin: "10px 0", color: "#92400e", fontSize: 13 }}>Aucun paiement ne sera ajouté à la caisse. Le client pourra payer en une ou plusieurs fois depuis l'historique des ventes.</p>
-                      <button type="button" className={styles.cashMethodButton} disabled={paying || !creditCustomerName.trim()} onClick={handleCreditSale}>
+                      <button type="button" className={styles.cashMethodButton} disabled={paying || !ticketCustomerName.trim()} onClick={handleCreditSale}>
                         <span className={styles.paymentMethodIcon}>✓</span>
                         <div><strong>{paying ? "ENREGISTREMENT..." : "CONFIRMER LA VENTE À CRÉDIT"}</strong></div>
                       </button>

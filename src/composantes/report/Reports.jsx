@@ -4,7 +4,8 @@ import { useNavigate } from "react-router-dom";
 import {
 
   collection,
-
+  doc,
+  getDoc,
   onSnapshot,
 
   addDoc,
@@ -70,6 +71,11 @@ function Reports() {
 
   const [showExpenseModal, setShowExpenseModal] = useState(false);
   const [selectedExpense, setSelectedExpense] = useState(null);
+  const [activeDebtDetails, setActiveDebtDetails] = useState(null);
+  const [saleLookupId, setSaleLookupId] = useState("");
+  const [saleLookupResult, setSaleLookupResult] = useState(null);
+  const [saleLookupLoading, setSaleLookupLoading] = useState(false);
+  const [saleLookupError, setSaleLookupError] = useState("");
 
 
 
@@ -805,26 +811,23 @@ const filteredSales = useMemo(() => {
   // Sépare l'argent reçu sur les ventes du jour et les règlements de dettes.
   // Les paiements ajoutés dans paymentHistory sont rattachés à leur date réelle.
   const collectionBreakdown = useMemo(() => {
-    const result = { sales: 0, debts: 0, total: 0 };
+    const result = { sales: 0, debts: 0, total: 0, debtDetails: [] };
     if (!selectedPeriod) return result;
 
     allSales.forEach((sale) => {
-      if (sale.status === "cancelled") return;
+      if (sale.status === "cancelled" || sale.status === "pending_sync") return;
       if (isAdmin && selectedEmployeeId !== "all" && sale.userId !== selectedEmployeeId) return;
 
       const saleDate = getDate(sale.offlineCreatedAt || sale.createdAt || sale.date);
-      // Une vente est une ancienne dette si elle a été créée avant
-      // le début de la période sélectionnée.
       const isPreviousPeriodSale = !saleDate || saleDate < selectedPeriod.start;
       const saleTotal = Math.max(0, Number(sale.total || 0));
       const history = Array.isArray(sale.paymentHistory) ? sale.paymentHistory : [];
       const hasReceived = sale.amountReceived !== undefined && sale.amountReceived !== null;
       const hasCashReceived = sale.cashReceived !== undefined && sale.cashReceived !== null;
       const currentReceived = Number(hasReceived ? sale.amountReceived : hasCashReceived ? sale.cashReceived : 0);
-      const historyTotal = history.reduce((sum, payment) => sum + Number(payment.amount || 0), 0);
+      const historyTotal = history.reduce((sum, payment) => sum + Math.max(0, Number(payment.amount || 0)), 0);
       const status = String(sale.paymentStatus || "").toLowerCase();
 
-      // La part initialement reçue appartient à la date de la vente.
       let initialReceived = 0;
       if (hasReceived || hasCashReceived) {
         initialReceived = history.length ? Math.max(0, currentReceived - historyTotal) : currentReceived;
@@ -836,27 +839,53 @@ const filteredSales = useMemo(() => {
         result.sales += initialReceived;
       }
 
-      history.forEach((payment) => {
-        const paidAt = getDate(payment.paidAt);
+      history.forEach((payment, index) => {
+        const paidAt = getDate(payment.paidAt || payment.createdAt || payment.date);
         if (!paidAt || paidAt < selectedPeriod.start || paidAt > selectedPeriod.end) return;
-        const amount = Number(payment.amount || 0);
-        // Le paiement appartient aux ventes de la période si la vente
-        // a été créée pendant cette période. Sinon, c'est une ancienne dette.
+        const amount = Math.max(0, Number(payment.amount || 0));
         if (isPreviousPeriodSale) {
           result.debts += amount;
+          result.debtDetails.push({
+            id: `${sale.id || sale.saleId || "sale"}-${index}`,
+            saleId: sale.id || sale.saleId || "-",
+            customerName: sale.customerName || "Client non renseigné",
+            saleDate,
+            paidAt,
+            amount,
+            method: payment.method || sale.paymentMethod || "Non renseigné",
+            userName: payment.userName || payment.cashierName || sale.userName || sale.cashierName || "Non renseigné",
+            inferred: false,
+          });
         } else {
           result.sales += amount;
         }
       });
 
-      // Anciennes ventes sans paymentHistory : on ne peut pas reconstituer
-      // la date exacte d'un paiement différé. On conserve leur montant initial.
-      if (!history.length && !saleDate && currentReceived > 0) {
-        result.sales += 0;
+      // Compatibilité avec les anciennes ventes réglées sans paymentHistory.
+      // lastPaymentAt permet de dater le règlement, mais le montant reste une reconstitution.
+      if (!history.length && isPreviousPeriodSale) {
+        const lastPaymentDate = getDate(sale.lastPaymentAt);
+        const normalizedReceived = getSaleReceivedAmount(sale);
+        if (lastPaymentDate && lastPaymentDate >= selectedPeriod.start &&
+            lastPaymentDate <= selectedPeriod.end && normalizedReceived > 0) {
+          result.debts += normalizedReceived;
+          result.debtDetails.push({
+            id: `${sale.id || sale.saleId || "sale"}-reconstructed`,
+            saleId: sale.id || sale.saleId || "-",
+            customerName: sale.customerName || "Client non renseigné",
+            saleDate,
+            paidAt: lastPaymentDate,
+            amount: normalizedReceived,
+            method: sale.paymentMethod || "Non renseigné",
+            userName: sale.userName || sale.cashierName || "Non renseigné",
+            inferred: true,
+          });
+        }
       }
     });
 
     result.total = result.sales + result.debts;
+    result.debtDetails.sort((a, b) => (b.paidAt?.getTime?.() || 0) - (a.paidAt?.getTime?.() || 0));
     return result;
   }, [allSales, selectedPeriod, isAdmin, selectedEmployeeId]);
 
@@ -876,6 +905,27 @@ const filteredSales = useMemo(() => {
       if (!["unpaid", "partial"].includes(String(sale.paymentStatus || "").toLowerCase())) return total;
       return total + remaining;
     }, 0);
+  }, [allSales, isAdmin, selectedEmployeeId]);
+
+  const outstandingDebtDetails = useMemo(() => {
+    return allSales
+      .filter((sale) => {
+        if (sale.status === "cancelled" || sale.status === "pending_sync") return false;
+        if (isAdmin && selectedEmployeeId !== "all" && sale.userId !== selectedEmployeeId) return false;
+        return getSaleRemainingAmount(sale) > 0 &&
+          ["unpaid", "partial"].includes(String(sale.paymentStatus || "").toLowerCase());
+      })
+      .map((sale) => ({
+        id: sale.id || sale.saleId || `${sale.customerName || "vente"}-${sale.total}`,
+        customerName: sale.customerName || "Client non renseigné",
+        saleDate: getDate(sale.offlineCreatedAt || sale.createdAt || sale.date),
+        total: Math.max(0, Number(sale.total || 0)),
+        received: getSaleReceivedAmount(sale),
+        remaining: getSaleRemainingAmount(sale),
+        userName: sale.userName || sale.cashierName || sale.sellerName || "Non renseigné",
+        paymentStatus: sale.paymentStatus || "unpaid",
+      }))
+      .sort((a, b) => (b.saleDate?.getTime?.() || 0) - (a.saleDate?.getTime?.() || 0));
   }, [allSales, isAdmin, selectedEmployeeId]);
 
 
@@ -1097,12 +1147,24 @@ const filteredSales = useMemo(() => {
       }
 
       history.forEach((payment) => {
-        const paidAt = getDate(payment.paidAt);
+        const paidAt = getDate(payment.paidAt || payment.createdAt || payment.date);
         if (!paidAt || paidAt < selectedPeriod.start || paidAt > selectedPeriod.end) return;
         const method = normalizePaymentMethod(payment.method || sale.paymentMethod || "cash");
         const bucket = isPreviousPeriodSale ? "debts" : "sales";
         totals[bucket][method] += Number(payment.amount || 0);
       });
+
+      // Même reconstitution que dans le détail des dettes encaissées :
+      // certaines anciennes ventes ont lastPaymentAt mais pas paymentHistory.
+      if (!history.length && isPreviousPeriodSale) {
+        const lastPaymentDate = getDate(sale.lastPaymentAt);
+        const reconstructedAmount = getSaleReceivedAmount(sale);
+        if (lastPaymentDate && lastPaymentDate >= selectedPeriod.start &&
+            lastPaymentDate <= selectedPeriod.end && reconstructedAmount > 0) {
+          const method = normalizePaymentMethod(sale.lastPaymentMethod || sale.paymentMethod || "cash");
+          totals.debts[method] += reconstructedAmount;
+        }
+      }
     });
     return totals;
   }, [allSales, selectedPeriod, isAdmin, selectedEmployeeId]);
@@ -1327,6 +1389,63 @@ const filteredSales = useMemo(() => {
 
     )} FC`;
 
+  };
+
+
+  // Recherche directe d'une vente par son identifiant Firestore.
+  const searchSaleById = async () => {
+    const id = saleLookupId.trim();
+    if (!id) {
+      setSaleLookupError("Saisis l'identifiant complet de la vente.");
+      setSaleLookupResult(null);
+      return;
+    }
+
+    setSaleLookupLoading(true);
+    setSaleLookupError("");
+    setSaleLookupResult(null);
+
+    try {
+      // Les tableaux du rapport affichent parfois seulement les 6 derniers caractères.
+      // On cherche donc d'abord dans les ventes déjà chargées par magasin.
+      const matches = sales.filter((sale) =>
+        sale.id === id || sale.id.endsWith(id)
+      );
+
+      if (matches.length > 1) {
+        setSaleLookupError(`Plusieurs ventes correspondent à « ${id} ». Saisis l'identifiant complet.`);
+        return;
+      }
+
+      if (matches.length === 1) {
+        setSaleLookupResult(matches[0]);
+        return;
+      }
+
+      // Si aucun résultat local, on tente une recherche par identifiant Firestore complet.
+      const saleRef = doc(db, "sales", id);
+      const saleSnap = await getDoc(saleRef);
+
+      if (!saleSnap.exists()) {
+        setSaleLookupError("Aucune vente trouvée. Vérifie l'identifiant complet ou ses 6 derniers caractères.");
+        return;
+      }
+
+      const saleData = saleSnap.data();
+      if (saleData.storeId !== storeId) {
+        setSaleLookupError("Cette vente n'appartient pas à votre magasin.");
+        return;
+      }
+
+      setSaleLookupResult({ id: saleSnap.id, ...saleData });
+    } catch (error) {
+      console.error("Erreur recherche vente par ID :", error);
+      setSaleLookupError(error.code === "permission-denied"
+        ? "Accès refusé par les règles Firebase."
+        : `Impossible de rechercher cette vente${error.code ? ` (${error.code})` : ""}.`);
+    } finally {
+      setSaleLookupLoading(false);
+    }
   };
 
 
@@ -1798,30 +1917,46 @@ const filteredSales = useMemo(() => {
           </div>
         </div>
 
-        <div className={styles.statCard}>
+        <div
+          className={styles.statCard}
+          role="button"
+          tabIndex={0}
+          onClick={() => setActiveDebtDetails("outstanding")}
+          onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); setActiveDebtDetails("outstanding"); } }}
+          style={{ cursor: "pointer", background: "#ffffff", border: "1px solid #e2e8f0", borderLeft: "3px solid #94a3b8", borderRadius: 10, boxShadow: "none" }}
+          title="Cliquer pour afficher le détail des dettes ouvertes"
+        >
           <div>
-            <span>Total des dettes encore ouvertes</span>
-            <strong>{formatMoney(totalOutstanding)}</strong>
+            <span style={{ color: "#475569", fontWeight: 600 }}>Total des dettes encore ouvertes <small style={{ color: "#64748b", fontWeight: 400 }}>· Voir détails</small></span>
+            <strong style={{ display: "block", color: "#0f172a" }}>{formatMoney(totalOutstanding)}</strong>
             <small style={{ display: "block", marginTop: 5, color: "#64748b", fontSize: 11 }}>
-              Total des soldes encore dus sur toutes les ventes du magasin, y compris les anciennes dettes.
+              Soldes encore dus sur toutes les ventes du magasin.
             </small>
           </div>
         </div>
 
-        <div className={styles.statCard}>
+        <div
+          className={styles.statCard}
+          role="button"
+          tabIndex={0}
+          onClick={() => setActiveDebtDetails("collected")}
+          onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); setActiveDebtDetails("collected"); } }}
+          style={{ cursor: "pointer", background: "#ffffff", border: "1px solid #e2e8f0", borderLeft: "3px solid #94a3b8", borderRadius: 10, boxShadow: "none" }}
+          title="Cliquer pour afficher les règlements de dettes de la période"
+        >
           <div>
-            <span>Dettes encaissées pendant la période</span>
-            <strong>{formatMoney(debtCollected)}</strong>
+            <span style={{ color: "#475569", fontWeight: 600 }}>Dettes encaissées pendant la période <small style={{ color: "#64748b", fontWeight: 400 }}>· Voir détails</small></span>
+            <strong style={{ display: "block", color: "#0f172a" }}>{formatMoney(debtCollected)}</strong>
             <small style={{ display: "block", marginTop: 5, color: "#64748b", fontSize: 11 }}>
-              Paiements reçus aujourd'hui pour des ventes faites auparavant
+              Paiements reçus pendant la période pour des ventes antérieures.
             </small>
           </div>
         </div>
 
-        <div className={styles.statCard}>
+        <div className={styles.statCard} style={{ background: "#ffffff", border: "1px solid #e2e8f0", borderLeft: "3px solid #94a3b8", borderRadius: 10, boxShadow: "none" }}>
           <div>
-            <span>Total de tous les encaissements</span>
-            <strong>{formatMoney(totalCollected)}</strong>
+            <span style={{ color: "#475569", fontWeight: 600 }}>Total de tous les encaissements</span>
+            <strong style={{ display: "block", color: "#0f172a" }}>{formatMoney(totalCollected)}</strong>
             <small style={{ display: "block", marginTop: 5, color: "#64748b", fontSize: 11 }}>
               Encaissements des ventes + règlements des dettes
             </small>
@@ -3212,6 +3347,130 @@ const filteredSales = useMemo(() => {
       )}
 
 
+
+      {activeDebtDetails && (
+        <div
+          className={styles.modalOverlay}
+          onClick={() => setActiveDebtDetails(null)}
+          style={{ zIndex: 1200 }}
+        >
+          <div
+            className={styles.expenseDetailModal}
+            onClick={(event) => event.stopPropagation()}
+            style={{ width: "min(900px, 95vw)", maxHeight: "85vh", overflowY: "auto" }}
+          >
+            <div className={styles.modalProductHeader}>
+              <div>
+                <span className={styles.sectionLabel}>DÉTAIL DU RAPPORT</span>
+                <h2>{activeDebtDetails === "outstanding" ? "Détail des dettes encore ouvertes" : "Détail des dettes encaissées"}</h2>
+                <p>{activeDebtDetails === "outstanding" ? `${outstandingDebtDetails.length} vente(s) avec un solde restant` : `${collectionBreakdown.debtDetails.length} règlement(s) enregistré(s) pendant la période`}</p>
+              </div>
+              <button type="button" className={styles.closeButton} onClick={() => setActiveDebtDetails(null)}>✕</button>
+            </div>
+
+            <div style={{ margin: "14px", padding: 14, border: "1px solid #e2e8f0", borderRadius: 10, background: "#f8fafc" }}>
+              <strong style={{ display: "block", marginBottom: 8, color: "#0f172a" }}>Rechercher une vente par son identifiant</strong>
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                <input
+                  value={saleLookupId}
+                  onChange={(event) => setSaleLookupId(event.target.value)}
+                  onKeyDown={(event) => { if (event.key === "Enter") searchSaleById(); }}
+                  placeholder="Ex. 5a5f84 ou identifiant complet"
+                  style={{ flex: "1 1 240px", minWidth: 0, padding: "10px 12px", border: "1px solid #cbd5e1", borderRadius: 8 }}
+                />
+                <button type="button" onClick={searchSaleById} disabled={saleLookupLoading} style={{ padding: "10px 14px", border: 0, borderRadius: 8, background: "#1d4ed8", color: "white", cursor: "pointer" }}>
+                  {saleLookupLoading ? "Recherche…" : "Rechercher"}
+                </button>
+              </div>
+              {saleLookupError && <p style={{ color: "#b91c1c", margin: "8px 0 0", fontSize: 13 }}>{saleLookupError}</p>}
+              {saleLookupResult && (
+                <div style={{ marginTop: 12, padding: 12, background: "white", border: "1px solid #cbd5e1", borderRadius: 8 }}>
+                  <strong>Vente trouvée — #{saleLookupResult.id}</strong>
+                  <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: 8, marginTop: 10, fontSize: 13 }}>
+                    <div><span style={{ color: "#64748b" }}>Client</span><br/><b>{saleLookupResult.customerName || saleLookupResult.clientName || "Non renseigné"}</b></div>
+                    <div><span style={{ color: "#64748b" }}>Statut</span><br/><b>{saleLookupResult.status || "Non renseigné"}</b></div>
+                    <div><span style={{ color: "#64748b" }}>Paiement</span><br/><b>{saleLookupResult.paymentStatus || "Non renseigné"}</b></div>
+                    <div><span style={{ color: "#64748b" }}>Total</span><br/><b>{formatMoney(saleLookupResult.total)}</b></div>
+                    <div><span style={{ color: "#64748b" }}>Déjà encaissé (calculé)</span><br/><b>{formatMoney(getSaleReceivedAmount(saleLookupResult))}</b></div>
+                    <div><span style={{ color: "#64748b" }}>Reste à payer (calculé)</span><br/><b>{formatMoney(getSaleRemainingAmount(saleLookupResult))}</b></div>
+                    <div><span style={{ color: "#64748b" }}>lastPaymentAt</span><br/><b>{saleLookupResult.lastPaymentAt?.toDate ? saleLookupResult.lastPaymentAt.toDate().toLocaleString("fr-FR") : saleLookupResult.lastPaymentAt ? String(saleLookupResult.lastPaymentAt) : "Absent"}</b></div>
+                    <div><span style={{ color: "#64748b" }}>Nombre de paiements détaillés</span><br/><b>{Array.isArray(saleLookupResult.paymentHistory) ? saleLookupResult.paymentHistory.length : 0}</b></div>
+                  </div>
+                  <details style={{ marginTop: 10 }}>
+                    <summary style={{ cursor: "pointer", color: "#1d4ed8", fontWeight: 600 }}>Afficher paymentHistory et les champs de paiement</summary>
+                    <pre style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere", fontSize: 12, background: "#f1f5f9", padding: 10, borderRadius: 6 }}>{JSON.stringify({ amountReceived: saleLookupResult.amountReceived ?? null, cashReceived: saleLookupResult.cashReceived ?? null, remainingAmount: saleLookupResult.remainingAmount ?? null, paymentStatus: saleLookupResult.paymentStatus ?? null, lastPaymentAt: saleLookupResult.lastPaymentAt?.toDate ? saleLookupResult.lastPaymentAt.toDate().toISOString() : saleLookupResult.lastPaymentAt ?? null, paymentHistory: saleLookupResult.paymentHistory ?? null }, null, 2)}</pre>
+                  </details>
+                </div>
+              )}
+            </div>
+
+            {activeDebtDetails === "outstanding" ? (
+              <>
+                {outstandingDebtDetails.length === 0 ? (
+                  <p style={{ padding: 18, color: "#64748b" }}>Aucune dette ouverte pour ce filtre.</p>
+                ) : (
+                  <div style={{ overflowX: "auto" }}>
+                    <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}>
+                      <thead><tr style={{ textAlign: "left", background: "#f8fafc" }}>
+                        <th style={{ padding: 10 }}>Client</th><th style={{ padding: 10 }}>Date</th><th style={{ padding: 10 }}>Vendeur</th><th style={{ padding: 10 }}>Montant vente</th><th style={{ padding: 10 }}>Déjà payé</th><th style={{ padding: 10 }}>Reste dû</th>
+                      </tr></thead>
+                      <tbody>{outstandingDebtDetails.map((item) => (
+                        <tr key={item.id} style={{ borderTop: "1px solid #e2e8f0" }}>
+                          <td style={{ padding: 10, fontWeight: 600 }}>{item.customerName}<small style={{ display: "block", color: "#94a3b8" }}>#{String(item.id).slice(-6)}</small></td>
+                          <td style={{ padding: 10 }}>{item.saleDate ? item.saleDate.toLocaleString("fr-FR") : "Date inconnue"}</td>
+                          <td style={{ padding: 10 }}>{item.userName}</td>
+                          <td style={{ padding: 10 }}>{formatMoney(item.total)}</td>
+                          <td style={{ padding: 10 }}>{formatMoney(item.received)}</td>
+                          <td style={{ padding: 10, fontWeight: 700, color: "#b45309" }}>{formatMoney(item.remaining)}</td>
+                        </tr>
+                      ))}</tbody>
+                    </table>
+                  </div>
+                )}
+                <div style={{ display: "flex", justifyContent: "space-between", padding: 14, borderTop: "1px solid #e2e8f0", fontWeight: 700 }}><span>Total des soldes ouverts</span><span>{formatMoney(outstandingDebtDetails.reduce((sum, item) => sum + item.remaining, 0))}</span></div>
+              </>
+            ) : (
+              <>
+                {collectionBreakdown.debtDetails.length === 0 ? (
+                  <p style={{ padding: 18, color: "#64748b" }}>Aucun règlement de dette daté dans cette période. Si un paiement a été enregistré sans historique ni date de règlement, il ne peut pas être attribué à cette période.</p>
+                ) : (
+                  <>
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: 16, padding: "10px 14px", fontSize: 12, color: "#64748b" }}>
+                      <span><span style={{ display: "inline-block", width: 7, height: 7, borderRadius: "50%", background: "#64748b", marginRight: 7 }} />Paiement détaillé : présent dans paymentHistory</span>
+                      <span><span style={{ display: "inline-block", width: 7, height: 7, borderRadius: "50%", background: "#c08a42", marginRight: 7 }} />Montant reconstitué : estimé depuis les anciens champs</span>
+                    </div>
+                    <div style={{ overflowX: "auto" }}>
+                      <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}>
+                        <thead><tr style={{ textAlign: "left", background: "#f8fafc" }}>
+                          <th style={{ padding: 10 }}>Client</th><th style={{ padding: 10 }}>Type d'encaissement</th><th style={{ padding: 10 }}>Date de vente</th><th style={{ padding: 10 }}>Date d'encaissement</th><th style={{ padding: 10 }}>Caissier</th><th style={{ padding: 10 }}>Moyen</th><th style={{ padding: 10 }}>Montant encaissé</th>
+                        </tr></thead>
+                        <tbody>{collectionBreakdown.debtDetails.map((item) => (
+                          <tr key={item.id} style={{ borderTop: "1px solid #e2e8f0" }}>
+                            <td style={{ padding: 10, fontWeight: 600, color: "#0f172a" }}>{item.customerName}<small style={{ display: "block", color: "#94a3b8" }}>#{String(item.saleId).slice(-6)}</small></td>
+                            <td style={{ padding: 10 }}>
+                              <span style={{ display: "inline-block", padding: "4px 8px", borderRadius: 5, fontSize: 11, fontWeight: 600, whiteSpace: "nowrap", color: item.inferred ? "#8a5a20" : "#475569", background: item.inferred ? "#faf5eb" : "#f1f5f9", border: `1px solid ${item.inferred ? "#ead9bd" : "#e2e8f0"}` }}>
+                                {item.inferred ? "Reconstitué" : "Détaillé"}
+                              </span>
+                            </td>
+                            <td style={{ padding: 10, color: "#334155" }}>{item.saleDate ? item.saleDate.toLocaleDateString("fr-FR") : "Date inconnue"}</td>
+                            <td style={{ padding: 10, color: "#334155" }}>{item.paidAt ? item.paidAt.toLocaleString("fr-FR") : "Date inconnue"}</td>
+                            <td style={{ padding: 10, color: "#334155" }}>{item.userName}</td>
+                            <td style={{ padding: 10, color: "#334155" }}>{item.method}</td>
+                            <td style={{ padding: 10, fontWeight: 700, color: "#0f172a", whiteSpace: "nowrap" }}>{formatMoney(item.amount)}</td>
+                          </tr>
+                        ))}</tbody>
+                      </table>
+                    </div>
+                  </>
+                )}
+                <div style={{ display: "flex", justifyContent: "space-between", padding: 14, borderTop: "1px solid #e2e8f0", fontWeight: 700 }}><span>Total des dettes encaissées</span><span>{formatMoney(collectionBreakdown.debtDetails.reduce((sum, item) => sum + item.amount, 0))}</span></div>
+                <p style={{ margin: "0 14px 14px", color: "#64748b", fontSize: 12 }}>« Détaillé » correspond à un paiement enregistré individuellement dans paymentHistory. « Reconstitué » correspond à une estimation issue des anciens champs de paiement et de lastPaymentAt ; il est moins précis et doit être vérifié en cas d'écart. Les deux catégories sont incluses dans le total.</p>
+              </>
+            )}
+            <div className={styles.modalFooter}><button type="button" onClick={() => setActiveDebtDetails(null)}>Fermer</button></div>
+          </div>
+        </div>
+      )}
 
       {/* =====================================================
           MODAL DÉTAILS D'UNE DÉPENSE

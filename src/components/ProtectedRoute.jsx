@@ -1,9 +1,9 @@
+
 import { Navigate, useLocation } from "react-router-dom";
 
-// Les permissions déterminent les accès, indépendamment du rôle.
-// Ce contrôle côté React doit être complété par les règles Firestore.
 function ProtectedRoute({ children, permission }) {
   const location = useLocation();
+
   let session = null;
 
   try {
@@ -14,48 +14,86 @@ function ProtectedRoute({ children, permission }) {
     localStorage.removeItem("storeSession");
   }
 
+  // Toute session doit posséder un magasin et un identifiant utilisateur.
   if (!session?.storeId || !(session.uid || session.userId)) {
     return <Navigate to="/" replace />;
   }
 
   const role = session.role;
-  const isAdmin = role === "admin" && session.loginMode === "admin";
+  const loginMode = session.loginMode;
   const permissions = session.permissions || {};
 
-  // L'administration nécessite une authentification administrateur réelle.
-  // Une session employé ne devient jamais admin via un simple champ role.
-  if (isAdmin) return children;
+  console.log("[PROTECTED ROUTE]", {
+  path: location.pathname,
+  storeId: session?.storeId,
+  role: session?.role,
+  loginMode: session?.loginMode,
+  permission,
+  permissionValue: permissions[permission],
+});
 
-  const employeeLogin =
-    session.loginMode === "employeeCode" ||
-    session.loginMode === "employee";
+  // Administrateur : accès à tous les modules.
+  // Tolère les anciennes sessions sans loginMode.
+  const isAdmin =
+    role === "admin" &&
+    loginMode !== "employeeCode" &&
+    loginMode !== "employee";
 
-  if (!employeeLogin || !["cashier", "manager"].includes(role)) {
-    return <Navigate to="/" replace />;
-  }
-
-  // Le tableau de bord est le point d'entrée des employés autorisés
-  // à gérer au moins un module. Pas besoin d'une permission "dashboard"
-  // absente de l'actuel formulaire Employees.jsx.
-  if (!permission) {
-    const dashboardPermissions = [
-      "products", "stock", "stockAdjustment", "sales", "expenses",
-      "reports", "settings", "calendar", "cash-history",
-    ];
-    if (dashboardPermissions.some((key) => permissions[key] === true)) {
-      return children;
-    }
-  } else if (permissions[permission] === true) {
+  if (isAdmin) {
     return children;
   }
 
-  return (
-    <Navigate
-      to="/"
-      replace
-      state={{ from: location.pathname, accessDenied: true }}
-    />
-  );
+  // Connexion employé uniquement par code.
+  const employeeLogin =
+    loginMode === "employeeCode" ||
+    loginMode === "employee";
+
+  if (!employeeLogin || !["cashier", "manager"].includes(role)) {
+    return (
+      <Navigate
+        to="/"
+        replace
+        state={{ from: location.pathname, accessDenied: true }}
+      />
+    );
+  }
+
+  // Vérification de la permission demandée.
+  if (permission && permissions[permission] !== true) {
+    return (
+      <Navigate
+        to="/dashboard"
+        replace
+        state={{ from: location.pathname, accessDenied: true }}
+      />
+    );
+  }
+
+  // Accès au Dashboard des employés.
+  if (!permission) {
+    const dashboardPermissions = [
+      "products",
+      "stock",
+      "stockAdjustment",
+      "sales",
+      "expenses",
+      "reports",
+      "settings",
+      "calendar",
+      "cash-history",
+      "pos",
+    ];
+
+    const hasAccess = dashboardPermissions.some(
+      (key) => permissions[key] === true
+    );
+
+    if (!hasAccess) {
+      return <Navigate to="/" replace />;
+    }
+  }
+
+  return children;
 }
 
 export default ProtectedRoute;

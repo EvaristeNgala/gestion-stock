@@ -83,6 +83,19 @@ function SalesHistory() {
   const [paymentAmount, setPaymentAmount] = useState("");
   const [savingPayment, setSavingPayment] = useState(false);
 
+  // Outil temporaire de correction des anciennes ventes (administrateur/développeur).
+  const [showSaleEditModal, setShowSaleEditModal] = useState(false);
+  const [editingSale, setEditingSale] = useState(null);
+  const [editItems, setEditItems] = useState([]);
+  const [editProducts, setEditProducts] = useState([]);
+  const [editCustomerName, setEditCustomerName] = useState("");
+  const [editCustomerPhone, setEditCustomerPhone] = useState("");
+  const [editReason, setEditReason] = useState("");
+  const [editNewProductId, setEditNewProductId] = useState("");
+  const [loadingEditProducts, setLoadingEditProducts] = useState(false);
+  const [savingSaleEdit, setSavingSaleEdit] = useState(false);
+  const [saleEditError, setSaleEditError] = useState("");
+
 
 
   const [showAdminCodeModal, setShowAdminCodeModal] = useState(false);
@@ -203,6 +216,11 @@ function SalesHistory() {
 
     session?.role || "cashier";
 
+  // Les libellés de rôle peuvent varier selon la session.
+  // L'accès effectif reste confirmé par settings/{storeId}.adminUid.
+  const isAdminRole = ["admin", "administrator", "administrateur", "owner", "superadmin", "super_admin"]
+    .includes(String(userRole).trim().toLowerCase());
+
 
 
   // ==============================
@@ -246,11 +264,9 @@ function SalesHistory() {
       (snapshot) => {
 
         const list = snapshot.docs.map((saleDoc) => ({
-
-          id: saleDoc.id,
-
           ...saleDoc.data(),
-
+          // L'identifiant Firestore prime sur un éventuel champ "id" enregistré.
+          id: saleDoc.id,
         }));
 
 
@@ -605,6 +621,309 @@ function SalesHistory() {
       alert(messages[error.message] || `Impossible d'enregistrer le paiement. ${error.code ? `[${error.code}] ` : ""}${error.message || "Erreur inconnue"}`);
     } finally {
       setSavingPayment(false);
+    }
+  };
+
+  // ==============================
+  // OUTIL TEMPORAIRE DE CORRECTION DES VENTES
+  // Réservé au rôle administrateur. Les paiements existants ne sont jamais supprimés.
+  // ==============================
+  const getProductBaseItem = (product, variant = null) => {
+    const variantQuantity = Math.max(1, Number(variant?.quantity || 1));
+    const basePurchasePrice = Number(product.purchasePrice || 0);
+    return {
+      productId: product.id,
+      name: product.productName || product.name || "Produit",
+      categoryName: product.categoryName || product.category || "Non classé",
+      variantType: variant?.type || product.stockUnit || "Unité",
+      quantity: 1,
+      price: Number(variant?.price ?? product.sellingPrice ?? product.price ?? 0),
+      sellingPrice: Number(variant?.price ?? product.sellingPrice ?? product.price ?? 0),
+      variantQuantity,
+      stockUnit: product.stockUnit || "",
+      basePurchasePrice,
+      purchasePrice: basePurchasePrice * variantQuantity,
+      baseQuantity: variantQuantity,
+      lineTotal: Number(variant?.price ?? product.sellingPrice ?? product.price ?? 0),
+      linePurchaseCost: basePurchasePrice * variantQuantity,
+      profit: Number(variant?.price ?? product.sellingPrice ?? product.price ?? 0) - basePurchasePrice * variantQuantity,
+      mixGroupId: null,
+      mixFormat: null,
+      mixPricingModel: null,
+      mixOfferPrice: null,
+      mixPackageCount: null,
+      mixOfferVariantType: null,
+    };
+  };
+
+  const openSaleEditor = async (sale) => {
+    if (!isAdminRole) {
+      alert("Cette correction est réservée aux administrateurs du magasin.");
+      return;
+    }
+    if (!sale || sale.status === "cancelled" || sale.isPendingLocal || !sales.some((item) => item.id === sale.id)) {
+      alert("Seules les ventes actives déjà enregistrées dans Firebase peuvent être corrigées.");
+      return;
+    }
+    if (!navigator.onLine) {
+      alert("Une connexion Internet est nécessaire pour corriger une ancienne vente.");
+      return;
+    }
+
+    setLoadingEditProducts(true);
+    setSaleEditError("");
+    try {
+      const productsSnapshot = await getDocsFromServer(query(
+        collection(db, "products"),
+        where("storeId", "==", storeId)
+      ));
+      const products = productsSnapshot.docs.map((productDoc) => ({ id: productDoc.id, ...productDoc.data() }));
+      setEditProducts(products);
+      setEditNewProductId("");
+      setEditingSale(sale);
+      setEditItems((Array.isArray(sale.items) ? sale.items : []).map((item) => {
+        const quantity = Number(item.quantity || 0);
+        const variantQuantity = Number(item.variantQuantity || 1);
+        const price = Number(item.sellingPrice ?? item.price ?? 0);
+        const basePurchasePrice = Number(item.basePurchasePrice ?? (Number(item.purchasePrice || 0) / variantQuantity));
+        return {
+          ...item,
+          quantity,
+          price,
+          sellingPrice: price,
+          variantQuantity,
+          baseQuantity: Number(item.baseQuantity ?? quantity * variantQuantity),
+          basePurchasePrice,
+          purchasePrice: Number(item.purchasePrice ?? basePurchasePrice * variantQuantity),
+        };
+      }));
+      setEditCustomerName(sale.customerName || "");
+      setEditCustomerPhone(sale.customerPhone || "");
+      setEditReason("");
+      setShowSaleEditModal(true);
+    } catch (error) {
+      console.error("Ouverture correction vente impossible :", error);
+      alert("Impossible de charger les produits nécessaires à la correction. Vérifiez votre connexion Internet et réessayez.");
+    } finally {
+      setLoadingEditProducts(false);
+    }
+  };
+
+  const updateEditItem = (index, changes) => {
+    setEditItems((current) => current.map((item, itemIndex) => {
+      if (itemIndex !== index) return item;
+      const next = { ...item, ...changes };
+      const quantity = Number(next.quantity || 0);
+      const price = Number(next.price || 0);
+      const variantQuantity = Number(next.variantQuantity || 1);
+      const purchasePrice = Number(next.purchasePrice ?? Number(next.basePurchasePrice || 0) * variantQuantity);
+      return {
+        ...next,
+        quantity,
+        price,
+        sellingPrice: price,
+        variantQuantity,
+        baseQuantity: quantity * variantQuantity,
+        purchasePrice,
+        lineTotal: quantity * price,
+        linePurchaseCost: quantity * purchasePrice,
+        profit: quantity * (price - purchasePrice),
+        // Une correction manuelle rompt le rattachement à une ancienne offre groupée.
+        mixGroupId: null,
+        mixFormat: null,
+        mixPricingModel: null,
+        mixOfferPrice: null,
+        mixPackageCount: null,
+        mixOfferVariantType: null,
+      };
+    }));
+  };
+
+  const changeEditItemProduct = (index, productId) => {
+    const product = editProducts.find((item) => item.id === productId);
+    if (!product) return;
+    const variants = Array.isArray(product.variants) ? product.variants : [];
+    const variant = variants[0] || null;
+    updateEditItem(index, getProductBaseItem(product, variant));
+  };
+
+  const changeEditItemVariant = (index, variantType) => {
+    const current = editItems[index];
+    const product = editProducts.find((item) => item.id === current?.productId);
+    if (!product) return;
+    const variant = (Array.isArray(product.variants) ? product.variants : []).find((item) => item.type === variantType);
+    if (variant) updateEditItem(index, getProductBaseItem(product, variant));
+  };
+
+  const addEditItem = () => {
+    const product = editProducts.find((item) => item.id === editNewProductId);
+    if (!product) return;
+    const variant = (Array.isArray(product.variants) ? product.variants : [])[0] || null;
+    setEditItems((current) => [...current, getProductBaseItem(product, variant)]);
+  };
+
+  const saveSaleCorrection = async () => {
+    if (!editingSale || savingSaleEdit) return;
+    if (!isAdminRole) {
+      setSaleEditError("Accès réservé à l'administrateur.");
+      return;
+    }
+    if (!editReason.trim()) {
+      setSaleEditError("Indiquez le motif de cette correction.");
+      return;
+    }
+    if (!editItems.length) {
+      setSaleEditError("Une vente doit contenir au moins un article.");
+      return;
+    }
+    if (editItems.some((item) => !item.productId || !Number.isFinite(Number(item.quantity)) || Number(item.quantity) <= 0 || !Number.isFinite(Number(item.price)) || Number(item.price) < 0 || Number(item.variantQuantity || 1) <= 0)) {
+      setSaleEditError("Vérifiez les produits, quantités et prix. Les quantités doivent être supérieures à zéro.");
+      return;
+    }
+    if (!navigator.onLine) {
+      setSaleEditError("Connexion Internet requise pour enregistrer la correction.");
+      return;
+    }
+
+    const normalizedItems = editItems.map((item) => {
+      const quantity = Number(item.quantity);
+      const price = Number(item.price);
+      const variantQuantity = Number(item.variantQuantity || 1);
+      const purchasePrice = Number(item.purchasePrice ?? Number(item.basePurchasePrice || 0) * variantQuantity);
+      const lineTotal = Math.round(price * quantity * 100) / 100;
+      const linePurchaseCost = Math.round(purchasePrice * quantity * 100) / 100;
+      return {
+        ...item,
+        quantity,
+        price,
+        sellingPrice: price,
+        variantQuantity,
+        baseQuantity: quantity * variantQuantity,
+        purchasePrice,
+        lineTotal,
+        linePurchaseCost,
+        profit: lineTotal - linePurchaseCost,
+      };
+    });
+    const newTotal = Math.round(normalizedItems.reduce((sum, item) => sum + item.lineTotal, 0) * 100) / 100;
+    const newTotalPurchaseCost = Math.round(normalizedItems.reduce((sum, item) => sum + item.linePurchaseCost, 0) * 100) / 100;
+    const newTotalItems = normalizedItems.reduce((sum, item) => sum + item.quantity, 0);
+
+    setSavingSaleEdit(true);
+    setSaleEditError("");
+    let savedCorrection = null;
+    try {
+      const saleRef = doc(db, "sales", editingSale.id);
+      await runTransaction(db, async (transaction) => {
+        const saleSnapshot = await transaction.get(saleRef);
+        if (!saleSnapshot.exists()) throw new Error("SALE_NOT_FOUND");
+        const currentSale = saleSnapshot.data();
+        if (currentSale.storeId !== storeId) throw new Error("INVALID_STORE");
+        if (currentSale.status === "cancelled") throw new Error("SALE_CANCELLED");
+        const received = getSaleReceivedAmount(currentSale);
+        if (newTotal < received) throw new Error("TOTAL_BELOW_RECEIVED");
+
+        const oldItems = Array.isArray(currentSale.items) ? currentSale.items : [];
+        const stockDeltas = {};
+        oldItems.forEach((item) => {
+          if (!item.productId) throw new Error("OLD_PRODUCT_ID_MISSING");
+          const oldBaseQuantity = Number(item.baseQuantity ?? Number(item.quantity || 0) * Number(item.variantQuantity || 1));
+          stockDeltas[item.productId] = Number(stockDeltas[item.productId] || 0) + oldBaseQuantity;
+        });
+        normalizedItems.forEach((item) => {
+          if (!item.productId) throw new Error("NEW_PRODUCT_ID_MISSING");
+          stockDeltas[item.productId] = Number(stockDeltas[item.productId] || 0) - Number(item.baseQuantity || 0);
+        });
+
+        const productReads = [];
+        for (const [productId, stockDelta] of Object.entries(stockDeltas)) {
+          if (Math.abs(stockDelta) < 0.000001) continue;
+          const productRef = doc(db, "products", productId);
+          const productSnapshot = await transaction.get(productRef);
+          if (!productSnapshot.exists()) throw new Error("PRODUCT_NOT_FOUND");
+          const productData = productSnapshot.data();
+          if (productData.storeId && productData.storeId !== storeId) throw new Error("INVALID_PRODUCT_STORE");
+          const nextStock = Number(productData.stock || 0) + stockDelta;
+          if (nextStock < 0) throw new Error("INSUFFICIENT_STOCK");
+          productReads.push({ productRef, nextStock });
+        }
+
+        const correction = {
+          correctedAt: new Date().toISOString(),
+          correctedBy: userId,
+          correctedByName: userName,
+          correctedByRole: userRole,
+          reason: editReason.trim(),
+          before: {
+            customerName: currentSale.customerName || "",
+            customerPhone: currentSale.customerPhone || "",
+            items: oldItems,
+            total: Number(currentSale.total || 0),
+          },
+          after: {
+            customerName: editCustomerName.trim(),
+            customerPhone: editCustomerPhone.trim(),
+            items: normalizedItems,
+            total: newTotal,
+          },
+        };
+        savedCorrection = correction;
+
+        // Toutes les lectures Firestore sont terminées avant les écritures.
+        productReads.forEach(({ productRef, nextStock }) => {
+          transaction.update(productRef, { stock: nextStock, updatedAt: serverTimestamp() });
+        });
+        const nextRemaining = Math.max(0, newTotal - received);
+        transaction.update(saleRef, {
+          items: normalizedItems,
+          total: newTotal,
+          totalItems: newTotalItems,
+          totalPurchaseCost: newTotalPurchaseCost,
+          profit: newTotal - newTotalPurchaseCost,
+          customerName: editCustomerName.trim(),
+          customerPhone: editCustomerPhone.trim(),
+          amountReceived: received,
+          remainingAmount: nextRemaining,
+          paymentStatus: nextRemaining === 0 ? "paid" : received > 0 ? "partial" : "unpaid",
+          correctionHistory: [...(Array.isArray(currentSale.correctionHistory) ? currentSale.correctionHistory : []), correction],
+          updatedAt: serverTimestamp(),
+        });
+      });
+
+      setSelectedSale((current) => current?.id === editingSale.id ? {
+        ...current,
+        items: normalizedItems,
+        total: newTotal,
+        totalItems: newTotalItems,
+        totalPurchaseCost: newTotalPurchaseCost,
+        profit: newTotal - newTotalPurchaseCost,
+        customerName: editCustomerName.trim(),
+        customerPhone: editCustomerPhone.trim(),
+        amountReceived: getSaleReceivedAmount(current),
+        remainingAmount: Math.max(0, newTotal - getSaleReceivedAmount(current)),
+        paymentStatus: newTotal <= getSaleReceivedAmount(current) ? "paid" : getSaleReceivedAmount(current) > 0 ? "partial" : "unpaid",
+        correctionHistory: [...(Array.isArray(current.correctionHistory) ? current.correctionHistory : []), ...(savedCorrection ? [savedCorrection] : [])],
+      } : current);
+      setShowSaleEditModal(false);
+      setEditingSale(null);
+      setEditReason("");
+      alert("La vente a été corrigée. Les paiements existants ont été conservés et le stock a été ajusté.");
+    } catch (error) {
+      console.error("Erreur correction ancienne vente :", error);
+      const messages = {
+        SALE_NOT_FOUND: "Vente introuvable.",
+        INVALID_STORE: "Cette vente n'appartient pas à ce magasin.",
+        SALE_CANCELLED: "Une vente annulée ne peut pas être corrigée.",
+        TOTAL_BELOW_RECEIVED: "Le nouveau total ne peut pas être inférieur au montant déjà encaissé. Les paiements sont protégés.",
+        OLD_PRODUCT_ID_MISSING: "Un ancien article n'a pas d'identifiant produit. Correction bloquée pour protéger le stock.",
+        NEW_PRODUCT_ID_MISSING: "Un article corrigé n'a pas d'identifiant produit.",
+        PRODUCT_NOT_FOUND: "Un produit de cette vente n'existe plus dans le stock.",
+        INVALID_PRODUCT_STORE: "Un produit appartient à un autre magasin.",
+        INSUFFICIENT_STOCK: "Stock insuffisant pour appliquer cette correction.",
+      };
+      setSaleEditError(messages[error.message] || `Échec de la correction : ${error.message || "erreur inconnue"}`);
+    } finally {
+      setSavingSaleEdit(false);
     }
   };
 
@@ -1951,6 +2270,22 @@ function SalesHistory() {
                 </div>
               )}
 
+              {Array.isArray(selectedSale.correctionHistory) && selectedSale.correctionHistory.length > 0 && (
+                <div style={{ marginTop: 14, padding: 12, background: "#f8fafc", border: "1px solid #e2e8f0", borderRadius: 10 }}>
+                  <strong>Historique des corrections développeur</strong>
+                  {selectedSale.correctionHistory.map((correction, index) => (
+                    <div key={`${correction.correctedAt || index}-${index}`} style={{ marginTop: 10, paddingTop: 10, borderTop: index ? "1px solid #e2e8f0" : "none", fontSize: 13 }}>
+                      <div style={{ display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
+                        <strong>{correction.correctedByName || "Administrateur"}</strong>
+                        <span style={{ color: "#64748b" }}>{formatDate(correction.correctedAt)} {formatTime(correction.correctedAt)}</span>
+                      </div>
+                      <p style={{ margin: "5px 0", color: "#475569" }}>Motif : {correction.reason || "Non précisé"}</p>
+                      <span style={{ color: "#64748b" }}>Total : {formatMoney(correction.before?.total)} → {formatMoney(correction.after?.total)}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+
               {selectedSale.status === "cancelled" && (
 
                 <div className={styles.cancelledNotice}>
@@ -2032,6 +2367,8 @@ function SalesHistory() {
                 {printing ? "Impression..." : "🖨 Réimprimer le ticket"}
               </button>
 
+              
+
               {selectedSale.status !== "cancelled" && !selectedSale.isPendingLocal && sales.some(s => s.id === selectedSale.id) && (
 
                 <button
@@ -2089,6 +2426,108 @@ function SalesHistory() {
       )}
 
 
+
+      {showSaleEditModal && editingSale && (
+        <div
+          onClick={() => !savingSaleEdit && setShowSaleEditModal(false)}
+          style={{ position: "fixed", inset: 0, zIndex: 1200, background: "rgba(15,23,42,.62)", display: "flex", alignItems: "center", justifyContent: "center", padding: 16 }}
+        >
+          <div
+            onClick={(event) => event.stopPropagation()}
+            style={{ width: "min(920px, 100%)", maxHeight: "92vh", overflowY: "auto", background: "#fff", borderRadius: 14, boxShadow: "0 24px 70px rgba(0,0,0,.25)", padding: 20, color: "#0f172a" }}
+          >
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 12, marginBottom: 16 }}>
+              <div>
+                <span style={{ fontSize: 11, fontWeight: 800, letterSpacing: ".08em", color: "#b45309" }}>OUTIL TEMPORAIRE • ADMINISTRATEUR</span>
+                <h2 style={{ margin: "5px 0" }}>Correction d'une ancienne vente</h2>
+                <p style={{ margin: 0, color: "#64748b", fontSize: 13 }}>Vente #{String(editingSale.id).slice(0, 12)} — les paiements déjà enregistrés sont conservés.</p>
+              </div>
+              <button type="button" onClick={() => setShowSaleEditModal(false)} disabled={savingSaleEdit} style={{ border: 0, background: "#f1f5f9", borderRadius: 8, padding: "7px 11px", fontSize: 20, cursor: "pointer" }}>×</button>
+            </div>
+
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(220px,1fr))", gap: 12, marginBottom: 16 }}>
+              <label style={{ display: "grid", gap: 5, fontSize: 13, fontWeight: 700 }}>Nom du client
+                <input value={editCustomerName} onChange={(event) => setEditCustomerName(event.target.value)} style={{ padding: 10, border: "1px solid #cbd5e1", borderRadius: 8 }} />
+              </label>
+              <label style={{ display: "grid", gap: 5, fontSize: 13, fontWeight: 700 }}>Téléphone du client
+                <input value={editCustomerPhone} onChange={(event) => setEditCustomerPhone(event.target.value)} style={{ padding: 10, border: "1px solid #cbd5e1", borderRadius: 8 }} />
+              </label>
+            </div>
+
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, margin: "18px 0 10px" }}>
+              <h3 style={{ margin: 0, fontSize: 16 }}>Articles de la vente</h3>
+              <span style={{ color: "#64748b", fontSize: 12 }}>{editItems.length} ligne(s)</span>
+            </div>
+
+            <div style={{ display: "grid", gap: 10 }}>
+              {editItems.map((item, index) => {
+                const product = editProducts.find((entry) => entry.id === item.productId);
+                const variants = Array.isArray(product?.variants) ? product.variants : [];
+                return (
+                  <div key={`${item.productId}-${index}`} style={{ border: "1px solid #e2e8f0", borderRadius: 10, padding: 12, display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(135px,1fr))", gap: 9, alignItems: "end" }}>
+                    <label style={{ display: "grid", gap: 5, fontSize: 12, fontWeight: 700 }}>Produit
+                      <select value={item.productId || ""} onChange={(event) => changeEditItemProduct(index, event.target.value)} style={{ minWidth: 0, width: "100%", padding: 9, border: "1px solid #cbd5e1", borderRadius: 7 }}>
+                        <option value="">Choisir un produit</option>
+                        {!product && item.productId && <option value={item.productId}>{item.name || "Produit introuvable"}</option>}
+                        {editProducts.map((entry) => <option key={entry.id} value={entry.id}>{entry.productName || entry.name || entry.id}</option>)}
+                      </select>
+                    </label>
+                    <label style={{ display: "grid", gap: 5, fontSize: 12, fontWeight: 700 }}>Variante
+                      <select value={variants.length ? (item.variantType || "") : "__base"} onChange={(event) => {
+                        if (event.target.value === "__base") {
+                          if (product) updateEditItem(index, getProductBaseItem(product, null));
+                        } else changeEditItemVariant(index, event.target.value);
+                      }} disabled={!product} style={{ minWidth: 0, width: "100%", padding: 9, border: "1px solid #cbd5e1", borderRadius: 7 }}>
+                        {variants.length ? variants.map((variant) => <option key={variant.type} value={variant.type}>{variant.type}</option>) : <option value="__base">{product?.stockUnit || "Unité"}</option>}
+                      </select>
+                    </label>
+                    <label style={{ display: "grid", gap: 5, fontSize: 12, fontWeight: 700 }}>Quantité
+                      <input type="number" min="0.001" step="any" value={item.quantity} onChange={(event) => updateEditItem(index, { quantity: event.target.value })} style={{ width: "100%", boxSizing: "border-box", padding: 9, border: "1px solid #cbd5e1", borderRadius: 7 }} />
+                    </label>
+                    <label style={{ display: "grid", gap: 5, fontSize: 12, fontWeight: 700 }}>Prix unitaire (FC)
+                      <input type="number" min="0" step="any" value={item.price} onChange={(event) => updateEditItem(index, { price: event.target.value })} style={{ width: "100%", boxSizing: "border-box", padding: 9, border: "1px solid #cbd5e1", borderRadius: 7 }} />
+                    </label>
+                    <button type="button" onClick={() => setEditItems((current) => current.filter((_, itemIndex) => itemIndex !== index))} style={{ padding: 9, border: "1px solid #fecaca", color: "#b91c1c", background: "#fff", borderRadius: 7, cursor: "pointer" }}>Retirer</button>
+                    <div style={{ gridColumn: "1 / -1", display: "flex", justifyContent: "space-between", gap: 8, color: "#64748b", fontSize: 12 }}>
+                      <span>{item.variantType || item.stockUnit || "Unité"} • conversion stock : {Number(item.variantQuantity || 1)}</span>
+                      <strong style={{ color: "#0f172a" }}>Sous-total : {formatMoney(Number(item.quantity || 0) * Number(item.price || 0))}</strong>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center", margin: "14px 0 18px" }}>
+              <select value={editNewProductId} onChange={(event) => setEditNewProductId(event.target.value)} style={{ flex: "1 1 240px", padding: 10, border: "1px solid #cbd5e1", borderRadius: 8 }}>
+                <option value="">Ajouter un produit...</option>
+                {editProducts.map((product) => <option key={product.id} value={product.id}>{product.productName || product.name || product.id}</option>)}
+              </select>
+              <button type="button" onClick={addEditItem} disabled={!editNewProductId} style={{ padding: "10px 14px", border: "1px solid #cbd5e1", borderRadius: 8, background: "#f8fafc", fontWeight: 700, cursor: "pointer" }}>+ Ajouter un article</button>
+            </div>
+
+            <div style={{ background: "#f8fafc", border: "1px solid #e2e8f0", borderRadius: 10, padding: 14, display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(160px,1fr))", gap: 10, marginBottom: 16 }}>
+              <div><span style={{ color: "#64748b", fontSize: 12 }}>Nouveau total</span><strong style={{ display: "block", fontSize: 20 }}>{formatMoney(editItems.reduce((sum, item) => sum + Number(item.quantity || 0) * Number(item.price || 0), 0))}</strong></div>
+              <div><span style={{ color: "#64748b", fontSize: 12 }}>Déjà encaissé (protégé)</span><strong style={{ display: "block", fontSize: 20 }}>{formatMoney(getSaleReceivedAmount(editingSale))}</strong></div>
+              <div><span style={{ color: "#64748b", fontSize: 12 }}>Nouveau solde</span><strong style={{ display: "block", fontSize: 20 }}>{formatMoney(Math.max(0, editItems.reduce((sum, item) => sum + Number(item.quantity || 0) * Number(item.price || 0), 0) - getSaleReceivedAmount(editingSale)))}</strong></div>
+            </div>
+
+            <label style={{ display: "grid", gap: 6, marginBottom: 14, fontSize: 13, fontWeight: 700 }}>Motif obligatoire de la correction
+              <textarea value={editReason} onChange={(event) => { setEditReason(event.target.value); setSaleEditError(""); }} rows={3} placeholder="Ex. : quantité mal saisie lors de la vente..." style={{ width: "100%", boxSizing: "border-box", padding: 10, border: "1px solid #cbd5e1", borderRadius: 8, resize: "vertical" }} />
+            </label>
+
+            <div style={{ background: "#fffbeb", border: "1px solid #fde68a", color: "#92400e", borderRadius: 8, padding: 11, fontSize: 12, marginBottom: 14 }}>
+              Les paiements et leur historique ne seront pas modifiés. Le stock sera ajusté automatiquement. La correction sera bloquée si le nouveau total est inférieur à l'argent déjà encaissé ou si le stock devient insuffisant.
+            </div>
+
+            {saleEditError && <p role="alert" style={{ color: "#b91c1c", background: "#fef2f2", border: "1px solid #fecaca", borderRadius: 8, padding: 10, fontSize: 13 }}>{saleEditError}</p>}
+
+            <div style={{ display: "flex", justifyContent: "flex-end", flexWrap: "wrap", gap: 9 }}>
+              <button type="button" onClick={() => setShowSaleEditModal(false)} disabled={savingSaleEdit} style={{ padding: "11px 15px", border: "1px solid #cbd5e1", borderRadius: 8, background: "#fff", fontWeight: 700, cursor: "pointer" }}>Annuler</button>
+              <button type="button" onClick={saveSaleCorrection} disabled={savingSaleEdit || !editReason.trim() || !editItems.length} style={{ padding: "11px 16px", border: 0, borderRadius: 8, background: savingSaleEdit ? "#94a3b8" : "#1d4ed8", color: "#fff", fontWeight: 800, cursor: savingSaleEdit ? "wait" : "pointer" }}>{savingSaleEdit ? "Enregistrement..." : "Enregistrer la correction"}</button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {showAdminCodeModal && saleToCancel && (
 
@@ -2245,3 +2684,4 @@ function SalesHistory() {
 
 
 export default SalesHistory;
+  

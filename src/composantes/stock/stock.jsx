@@ -389,17 +389,26 @@ function Stock() {
       </header>
 
       {/* ==========================
-          BOUTON AJUSTEMENT
+          BOUTONS AJUSTEMENT ET HISTORIQUE
       =========================== */}
 
-      <button
-        className={styles.adjustButton}
-        onClick={() =>
-          navigate("/stock/adjustment")
-        }
-      >
-        Ajustement
-      </button>
+      <div className={styles.stockActions}>
+        <button
+          type="button"
+          className={styles.adjustButton}
+          onClick={() => navigate("/stock/adjustment")}
+        >
+          Ajustement
+        </button>
+
+        <button
+          type="button"
+          className={styles.historyButton}
+          onClick={() => navigate("/stock-history")}
+        >
+          Historique du stock
+        </button>
+      </div>
 
       {/* ==========================
           RESUME
