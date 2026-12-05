@@ -438,55 +438,31 @@ function Dashboard() {
   const cards = [
 
     {
-
       permission: "products",
       title: "Produits",
-
       description: "Gestion des produits",
-
       path: "/products",
-
-      icon: "📦",
-
     },
 
     {
-
       permission: "stock",
       title: "Stock",
-
       description: "Gestion des stocks",
-
       path: "/stock",
-
-      icon: "🏪",
-
     },
 
     {
-
       permission: "reports",
       title: "Rapports",
-
       description: "Statistiques et rapports",
-
       path: "/reports",
-
-      icon: "📊",
-
     },
 
     {
-
       permission: "settings",
       title: "Paramètres",
-
       description: "Configuration du magasin",
-
       path: "/settings",
-
-      icon: "⚙️",
-
     },
 
     ...(access("cash-history") ? [{
