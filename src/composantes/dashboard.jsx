@@ -136,19 +136,12 @@ function Dashboard() {
     "";
 
   const roleLabel =
-
     role === "admin"
-
       ? "Administrateur"
-
       : role === "manager"
-
         ? "Gérant"
-
         : role === "cashier"
-
           ? "Caissier"
-
           : "Utilisateur";
 
   // ==============================
@@ -438,6 +431,13 @@ function Dashboard() {
   const cards = [
 
     {
+      permission: "pos",
+      title: "POS (Test)",
+      description: "Accéder au point de vente pour effectuer un test",
+      path: "/pos",
+    },
+
+    {
       permission: "products",
       title: "Produits",
       description: "Gestion des produits",
@@ -466,15 +466,9 @@ function Dashboard() {
     },
 
     ...(access("cash-history") ? [{
-
       title: "Historique des caisses",
-
       description: "Ouvertures, clôtures et écarts",
-
       path: "/cash-history",
-
-      icon: "🧾",
-
     }] : []),
 
   ].filter(item => !item.permission || access(item.permission));

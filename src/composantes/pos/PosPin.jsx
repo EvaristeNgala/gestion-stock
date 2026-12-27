@@ -2,28 +2,32 @@
 import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { onAuthStateChanged, signOut } from "firebase/auth";
+import { Capacitor } from "@capacitor/core";
 import {
   collection,
   doc,
   getDoc,
   getDocs,
   query,
-  where
+  where,
 } from "firebase/firestore";
 import { auth, db } from "../../firebase";
 import "./posAccess.css";
 
 const UNLOCK_REQUEST_KEY = "stockManagerPosUnlockRequest";
+const IS_NATIVE = Capacitor.isNativePlatform();
 
 const readDevice = () => {
   try {
-    return JSON.parse(localStorage.getItem("stockManagerDeviceStore") || "null");
+    return JSON.parse(
+      localStorage.getItem("stockManagerDeviceStore") || "null"
+    );
   } catch {
     return null;
   }
 };
 
-const readJSON = (key, fallback) => {
+const readJSON = (key, fallback = null) => {
   try {
     return JSON.parse(localStorage.getItem(key) || "null") ?? fallback;
   } catch {
@@ -34,11 +38,9 @@ const readJSON = (key, fallback) => {
 export default function PosPin({ onUnlock, onLock }) {
   const navigate = useNavigate();
 
-  const [device] = useState(readDevice);
-
-  // Si cette information existe, la page PIN est en mode déverrouillage.
+  const [device, setDevice] = useState(readDevice);
   const [unlockRequest] = useState(() =>
-    readJSON(UNLOCK_REQUEST_KEY, null)
+    readJSON(UNLOCK_REQUEST_KEY)
   );
 
   const [pin, setPin] = useState("");
@@ -51,18 +53,118 @@ export default function PosPin({ onUnlock, onLock }) {
   const [logoutBusy, setLogoutBusy] = useState(false);
   const [logoutError, setLogoutError] = useState("");
 
+  // ==========================================
+  // VÉRIFICATION DU TERMINAL
+  // ==========================================
+
   useEffect(() => {
-    return onAuthStateChanged(auth, user => {
-      if (!user || !device || user.uid !== device.adminUid) {
+    const unsubscribe = onAuthStateChanged(auth, (user) => {
+      if (!user) {
+        setVerified(false);
         navigate("/", { replace: true });
         return;
       }
 
+      if (IS_NATIVE) {
+        const savedDevice = readDevice();
+
+        if (!savedDevice || user.uid !== savedDevice.adminUid) {
+          setVerified(false);
+          navigate("/", { replace: true });
+          return;
+        }
+
+        setDevice(savedDevice);
+        setVerified(true);
+        return;
+      }
+
+      const currentSession = readJSON("storeSession");
+
+      if (!currentSession?.storeId) {
+        setVerified(false);
+        navigate("/", { replace: true });
+        return;
+      }
+
+      setDevice({
+        storeId: currentSession.storeId,
+        adminUid: user.uid,
+        storeName: currentSession.storeName || "Mon magasin",
+      });
+
       setVerified(true);
     });
-  }, [device, navigate]);
 
-  // Vérification normale ou reprise d'une caisse verrouillée.
+    return () => unsubscribe();
+  }, [navigate]);
+
+  // ==========================================
+  // CONSTRUIRE LA SESSION ADMINISTRATEUR
+  // ==========================================
+
+  const createAdminSession = async () => {
+    const adminSnap = await getDoc(
+      doc(db, "users", device.adminUid)
+    );
+
+    const admin = adminSnap.exists()
+      ? adminSnap.data()
+      : null;
+
+    if (
+      !admin ||
+      admin.storeId !== device.storeId ||
+      admin.status === "inactive"
+    ) {
+      throw new Error("Administrateur non autorisé.");
+    }
+
+    return {
+      uid: device.adminUid,
+      userId: device.adminUid,
+      name: admin.name || "Administrateur",
+      role: "admin",
+      loginMode: "admin",
+      storeId: device.storeId,
+      storeName: device.storeName,
+      permissions: {
+        pos: true,
+        sales: true,
+        expenses: true,
+        settings: true,
+        "cash-history": true,
+      },
+    };
+  };
+
+  // ==========================================
+  // ACTIVER UN NOUVEL UTILISATEUR
+  // ==========================================
+
+  const activateAccount = (account) => {
+    localStorage.setItem(
+      "storeSession",
+      JSON.stringify(account)
+    );
+
+    // Supprimer uniquement les anciennes informations
+    // de sélection : ne pas supprimer les sessions Firebase.
+    localStorage.removeItem(UNLOCK_REQUEST_KEY);
+    localStorage.removeItem("posActiveUser");
+    localStorage.removeItem("posRequireSelection");
+    localStorage.removeItem("stockManagerActiveCashier");
+
+    setPin("");
+    onUnlock?.();
+
+    navigate("/pos", { replace: true });
+  };
+
+  // ==========================================
+  // VÉRIFIER LE PIN
+  // ==========================================
+
   const verify = async (code) => {
     if (!device || busy) return;
 
@@ -71,42 +173,46 @@ export default function PosPin({ onUnlock, onLock }) {
 
     try {
       if (!navigator.onLine) {
-        throw new Error("Internet requis pour vérifier le PIN.");
+        throw new Error(
+          "Internet requis pour vérifier le PIN."
+        );
       }
 
       // ==========================================
-      // MODE DÉVERROUILLAGE D'UNE CAISSE EXISTANTE
+      // CAS 1 : DÉVERROUILLAGE D'UNE CAISSE
       // ==========================================
+
       if (unlockRequest) {
         if (
           unlockRequest.storeId !== device.storeId ||
           !unlockRequest.userId ||
           !unlockRequest.cashSessionId
         ) {
-          throw new Error("Demande de déverrouillage invalide.");
+          throw new Error(
+            "Demande de déverrouillage invalide."
+          );
         }
 
-        // La session locale doit toujours appartenir au caissier initial.
-        const currentSession = readJSON("storeSession", null);
+        /*
+         * IMPORTANT :
+         * On ne compare plus l'utilisateur actuellement
+         * enregistré dans storeSession avec le propriétaire
+         * de la caisse verrouillée.
+         *
+         * Cela permet à un autre utilisateur autorisé
+         * de reprendre le POS sans fermer l'ancienne caisse.
+         */
 
-        const currentUserId =
-          currentSession?.uid || currentSession?.userId;
-
-        if (
-          !currentSession ||
-          currentSession.storeId !== device.storeId ||
-          currentUserId !== unlockRequest.userId
-        ) {
-          throw new Error("La session du caissier ne correspond plus.");
-        }
-
-        // Vérifier que la caisse existe toujours et reste ouverte.
+        // Vérifier que l'ancienne caisse appartient bien
+        // au magasin et à son propriétaire.
         const cashSnap = await getDoc(
           doc(db, "cashSessions", unlockRequest.cashSessionId)
         );
 
         if (!cashSnap.exists()) {
-          throw new Error("Cette session de caisse est introuvable.");
+          throw new Error(
+            "Cette session de caisse est introuvable."
+          );
         }
 
         const cashData = cashSnap.data();
@@ -116,113 +222,147 @@ export default function PosPin({ onUnlock, onLock }) {
           cashData.userId !== unlockRequest.userId ||
           cashData.status !== "open"
         ) {
-          throw new Error("Cette caisse n'est plus ouverte.");
+          throw new Error(
+            "Cette caisse n'est plus ouverte ou ne correspond pas à sa session."
+          );
         }
 
-        // Vérifier le compte propriétaire de la caisse.
-        const ownerSnap = await getDoc(
-          doc(db, "users", unlockRequest.userId)
+        // ==========================================
+        // PRIORITÉ AU PIN ADMINISTRATEUR
+        // ==========================================
+
+        const settingsSnap = await getDoc(
+          doc(db, "settings", device.storeId)
         );
 
-        if (!ownerSnap.exists()) {
-          throw new Error("Le compte du caissier est introuvable.");
-        }
-
-        const owner = ownerSnap.data();
+        const expectedAdminPin = String(
+          settingsSnap.data()?.adminPosCode ?? ""
+        ).trim();
 
         if (
-          owner.storeId !== device.storeId ||
-          owner.status === "inactive" ||
-          owner.canAccessPOS === false
+          expectedAdminPin &&
+          expectedAdminPin === code
         ) {
-          throw new Error("Ce caissier n'est plus autorisé à utiliser le POS.");
+          const adminAccount = await createAdminSession();
+
+          activateAccount(adminAccount);
+          return;
         }
 
-        const ownerIsAdmin =
-          owner.role === "admin" ||
-          currentSession.role === "admin";
+        // ==========================================
+        // RECHERCHER LE PROPRIÉTAIRE DU PIN
+        // ==========================================
+
+        // Recherche dans les deux champs utilisés
+        // par les différentes versions de l'application.
+        const [usersByCode, usersByPosPin] =
+          await Promise.all([
+            getDocs(
+              query(
+                collection(db, "users"),
+                where("storeId", "==", device.storeId),
+                where("code", "==", code)
+              )
+            ),
+
+            getDocs(
+              query(
+                collection(db, "users"),
+                where("storeId", "==", device.storeId),
+                where("posPin", "==", code)
+              )
+            ),
+          ]);
+
+        // Fusionner sans compter deux fois le même compte.
+        const matchedUsers = new Map();
+
+        usersByCode.docs.forEach((item) => {
+          matchedUsers.set(item.id, item);
+        });
+
+        usersByPosPin.docs.forEach((item) => {
+          matchedUsers.set(item.id, item);
+        });
+
+        if (matchedUsers.size > 1) {
+          throw new Error(
+            "Ce code PIN est attribué à plusieurs utilisateurs. Demandez à l'administrateur de définir des codes uniques."
+          );
+        }
+
+        const matchedUserDoc =
+          [...matchedUsers.values()][0] || null;
+
+        if (!matchedUserDoc) {
+          throw new Error(
+            "Code PIN incorrect ou utilisateur non autorisé."
+          );
+        }
+
+        const matchedUser = matchedUserDoc.data();
+
+        // ==========================================
+        // VÉRIFIER LES DROITS DU NOUVEL UTILISATEUR
+        // ==========================================
 
         if (
-          !ownerIsAdmin &&
-          (!["cashier", "manager"].includes(owner.role) ||
-            owner.permissions?.pos !== true)
+          matchedUser.storeId !== device.storeId ||
+          matchedUser.status === "inactive" ||
+          matchedUser.canAccessPOS === false ||
+          !["admin", "cashier", "manager"].includes(
+            matchedUser.role
+          ) ||
+          (
+            matchedUser.role !== "admin" &&
+            matchedUser.permissions?.pos !== true
+          )
         ) {
-          throw new Error("Ce compte n'est pas autorisé à utiliser le POS.");
-        }
-
-        // Vérifier d'abord le PIN du propriétaire.
-        let authorized = false;
-
-        if (ownerIsAdmin) {
-          const settingsSnap = await getDoc(
-            doc(db, "settings", device.storeId)
+          throw new Error(
+            "Cet utilisateur n'est pas autorisé à utiliser le POS."
           );
-
-          const expectedAdminPin = String(
-            settingsSnap.data()?.adminPosCode ?? ""
-          ).trim();
-
-          if (expectedAdminPin && expectedAdminPin === code) {
-            authorized = true;
-          }
-        } else {
-          const expectedOwnerPin = String(
-            owner.code || owner.posPin || ""
-          ).trim();
-
-          if (expectedOwnerPin && expectedOwnerPin === code) {
-            authorized = true;
-          }
         }
 
-        // L'administrateur du magasin peut aussi déverrouiller
-        // sans devenir propriétaire de la caisse.
-        if (!authorized) {
-          const settingsSnap = await getDoc(
-            doc(db, "settings", device.storeId)
-          );
+        // ==========================================
+        // CHANGER D'IDENTITÉ POS
+        // ==========================================
 
-          const expectedAdminPin = String(
-            settingsSnap.data()?.adminPosCode ?? ""
-          ).trim();
+        const nextAccount = {
+          uid: matchedUserDoc.id,
+          userId: matchedUserDoc.id,
+          name: matchedUser.name || "Employé",
+          role: matchedUser.role,
+          loginMode:
+            matchedUser.role === "admin"
+              ? "admin"
+              : "employeeCode",
+          storeId: device.storeId,
+          storeName: device.storeName,
+          permissions: matchedUser.permissions || {},
+        };
 
-          if (expectedAdminPin && expectedAdminPin === code) {
-            const adminSnap = await getDoc(
-              doc(db, "users", device.adminUid)
-            );
+        /*
+         * On change uniquement l'identité active.
+         *
+         * L'ancienne caisse reste ouverte dans Firebase.
+         * Le ticket précédent reste sauvegardé sous
+         * l'identifiant de son propriétaire.
+         */
 
-            const admin = adminSnap.exists()
-              ? adminSnap.data()
-              : null;
-
-            if (
-              admin &&
-              admin.storeId === device.storeId &&
-              admin.status !== "inactive"
-            ) {
-              authorized = true;
-            }
-          }
-        }
-
-        if (!authorized) {
-          throw new Error("Code PIN incorrect.");
-        }
-
-        // IMPORTANT :
-        // Ne pas remplacer storeSession.
-        // Le propriétaire reste le caissier initial.
-        localStorage.removeItem(UNLOCK_REQUEST_KEY);
-
-        setPin("");
-        onUnlock?.();
-        navigate("/pos", { replace: true });
+        activateAccount(nextAccount);
         return;
       }
 
       // ==========================================
-      // MODE CONNEXION NORMALE
+      // CAS 2 : CONNEXION INITIALE ANDROID
       // ==========================================
+
+      if (!IS_NATIVE) {
+        throw new Error(
+          "Aucune demande de déverrouillage active. Retournez au POS."
+        );
+      }
+
       const settings = await getDoc(
         doc(db, "settings", device.storeId)
       );
@@ -233,36 +373,11 @@ export default function PosPin({ onUnlock, onLock }) {
 
       let account = null;
 
+      // Connexion administrateur.
       if (adminCode && adminCode === code) {
-        const admin = await getDoc(
-          doc(db, "users", device.adminUid)
-        );
-
-        if (
-          !admin.exists() ||
-          admin.data().storeId !== device.storeId ||
-          admin.data().status === "inactive"
-        ) {
-          throw new Error("Administrateur non autorisé.");
-        }
-
-        account = {
-          uid: device.adminUid,
-          userId: device.adminUid,
-          name: admin.data().name || "Administrateur",
-          role: "admin",
-          loginMode: "admin",
-          storeId: device.storeId,
-          storeName: device.storeName,
-          permissions: {
-            pos: true,
-            sales: true,
-            expenses: true,
-            settings: true,
-            "cash-history": true
-          }
-        };
+        account = await createAdminSession();
       } else {
+        // Connexion employé.
         const users = await getDocs(
           query(
             collection(db, "users"),
@@ -299,7 +414,7 @@ export default function PosPin({ onUnlock, onLock }) {
           loginMode: "employeeCode",
           storeId: device.storeId,
           storeName: device.storeName,
-          permissions: data.permissions || {}
+          permissions: data.permissions || {},
         };
       }
 
@@ -312,18 +427,25 @@ export default function PosPin({ onUnlock, onLock }) {
       navigate("/pos", { replace: true });
 
     } catch (e) {
-      setError(e?.message || "Impossible de vérifier ce code.");
+      console.error("Erreur vérification PIN :", e);
+      setError(
+        e?.message || "Impossible de vérifier ce code."
+      );
       setPin("");
     } finally {
       setBusy(false);
     }
   };
 
+  // ==========================================
+  // CLAVIER NUMÉRIQUE
+  // ==========================================
+
   const digit = (value) => {
     if (busy) return;
 
     if (value === "erase") {
-      setPin(s => s.slice(0, -1));
+      setPin((current) => current.slice(0, -1));
       setError("");
       return;
     }
@@ -338,10 +460,14 @@ export default function PosPin({ onUnlock, onLock }) {
     }
   };
 
+  // ==========================================
+  // DÉCONNECTER LE MAGASIN
+  // ==========================================
+
   const disconnectDevice = async (event) => {
     event.preventDefault();
 
-    if (logoutBusy || !device) return;
+    if (logoutBusy || !device || !IS_NATIVE) return;
 
     setLogoutBusy(true);
     setLogoutError("");
@@ -353,7 +479,10 @@ export default function PosPin({ onUnlock, onLock }) {
         );
       }
 
-      const pending = readJSON("stockManagerOfflineSales", []);
+      const pending = readJSON(
+        "stockManagerOfflineSales",
+        []
+      );
 
       if (!Array.isArray(pending)) {
         throw new Error(
@@ -380,11 +509,14 @@ export default function PosPin({ onUnlock, onLock }) {
         !expected ||
         adminPin !== expected
       ) {
-        throw new Error("Code administrateur incorrect.");
+        throw new Error(
+          "Code administrateur incorrect."
+        );
       }
 
-      // Vérifier la caisse de ce terminal.
-      const active = readJSON("stockManagerActiveCashier", null);
+      const active = readJSON(
+        "stockManagerActiveCashier"
+      );
 
       if (
         active?.storeId === device.storeId &&
@@ -434,10 +566,14 @@ export default function PosPin({ onUnlock, onLock }) {
     }
   };
 
+  // ==========================================
+  // AFFICHAGE
+  // ==========================================
+
   if (!verified) {
     return (
       <main className="sm-access">
-        Vérification de la connexion…
+        <p>Vérification de la connexion…</p>
       </main>
     );
   }
@@ -471,10 +607,10 @@ export default function PosPin({ onUnlock, onLock }) {
           className="sm-pin-dots"
           aria-label={`${pin.length} chiffres saisis`}
         >
-          {[0, 1, 2, 3].map(i => (
+          {[0, 1, 2, 3].map((index) => (
             <span
-              key={i}
-              className={i < pin.length ? "filled" : ""}
+              key={index}
+              className={index < pin.length ? "filled" : ""}
             />
           ))}
         </div>
@@ -496,11 +632,11 @@ export default function PosPin({ onUnlock, onLock }) {
           "1", "2", "3",
           "4", "5", "6",
           "7", "8", "9",
-          "", "0", "erase"
-        ].map((value, i) =>
+          "", "0", "erase",
+        ].map((value, index) =>
           value ? (
             <button
-              key={i}
+              key={index}
               type="button"
               disabled={busy || showLogout}
               onClick={() => digit(value)}
@@ -508,32 +644,34 @@ export default function PosPin({ onUnlock, onLock }) {
               {value === "erase" ? "Effacer" : value}
             </button>
           ) : (
-            <div key={i} />
+            <div key={index} />
           )
         )}
       </section>
 
-      <button
-        type="button"
-        onClick={() => {
-          setShowLogout(true);
-          setAdminPin("");
-          setLogoutError("");
-        }}
-        style={{
-          margin: "20px auto",
-          display: "block",
-          padding: 12,
-          border: "1px solid #94a3b8",
-          borderRadius: 10,
-          background: "transparent",
-          color: "inherit"
-        }}
-      >
-        Déconnecter le magasin (administrateur)
-      </button>
+      {IS_NATIVE && (
+        <button
+          type="button"
+          onClick={() => {
+            setShowLogout(true);
+            setAdminPin("");
+            setLogoutError("");
+          }}
+          style={{
+            margin: "20px auto",
+            display: "block",
+            padding: 12,
+            border: "1px solid #94a3b8",
+            borderRadius: 10,
+            background: "transparent",
+            color: "inherit",
+          }}
+        >
+          Déconnecter le magasin (administrateur)
+        </button>
+      )}
 
-      {showLogout && (
+      {IS_NATIVE && showLogout && (
         <div
           role="dialog"
           aria-modal="true"
@@ -545,7 +683,7 @@ export default function PosPin({ onUnlock, onLock }) {
             background: "#0009",
             display: "grid",
             placeItems: "center",
-            padding: 16
+            padding: 16,
           }}
         >
           <form
@@ -556,13 +694,14 @@ export default function PosPin({ onUnlock, onLock }) {
               width: "100%",
               maxWidth: 400,
               padding: 24,
-              borderRadius: 16
+              borderRadius: 16,
             }}
           >
             <h2>Quitter le magasin</h2>
 
             <p>
-              Seul l'administrateur peut dissocier ce terminal du magasin.
+              Seul l'administrateur peut dissocier
+              ce terminal du magasin.
             </p>
 
             <label>
@@ -575,27 +714,38 @@ export default function PosPin({ onUnlock, onLock }) {
                 autoComplete="off"
                 required
                 value={adminPin}
-                onChange={e =>
+                onChange={(event) =>
                   setAdminPin(
-                    e.target.value.replace(/\D/g, "").slice(0, 4)
+                    event.target.value
+                      .replace(/\D/g, "")
+                      .slice(0, 4)
                   )
                 }
                 style={{
                   display: "block",
                   width: "100%",
                   padding: 12,
-                  marginTop: 8
+                  marginTop: 8,
                 }}
               />
             </label>
 
             {logoutError && (
-              <p role="alert" style={{ color: "#b91c1c" }}>
+              <p
+                role="alert"
+                style={{ color: "#b91c1c" }}
+              >
                 {logoutError}
               </p>
             )}
 
-            <div style={{ display: "flex", gap: 10, marginTop: 18 }}>
+            <div
+              style={{
+                display: "flex",
+                gap: 10,
+                marginTop: 18,
+              }}
+            >
               <button
                 type="button"
                 disabled={logoutBusy}
@@ -606,9 +756,13 @@ export default function PosPin({ onUnlock, onLock }) {
 
               <button
                 type="submit"
-                disabled={logoutBusy || adminPin.length !== 4}
+                disabled={
+                  logoutBusy || adminPin.length !== 4
+                }
               >
-                {logoutBusy ? "Vérification…" : "Déconnecter"}
+                {logoutBusy
+                  ? "Vérification…"
+                  : "Déconnecter"}
               </button>
             </div>
           </form>
